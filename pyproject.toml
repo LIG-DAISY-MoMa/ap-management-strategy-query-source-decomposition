@@ -7,6 +7,7 @@ name = "gateway-provenance"
 version = "0.1.0"
 description = "Query planning, evidence retrieval, and provenance through AP Explanation"
 requires-python = ">=3.10"
+license = {text = "MIT"}
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
