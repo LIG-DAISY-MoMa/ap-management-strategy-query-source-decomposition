@@ -2,19 +2,39 @@
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+# The import package stays `gateway_provenance` (her name) so her later commits
+# merge without renaming every import.
 [project]
-name = "gateway-provenance"
+name = "ap-management-strategy-query-source-decomposition"
 version = "0.1.0"
-description = "Query planning, evidence retrieval, and provenance through AP Explanation"
+description = "Query planning and source decomposition for ap-management's query strategy (from demo_gateway_provenance)"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-dynamic = ["dependencies"]
+# The core (planning, matching, llm, explanation, pipelines, datasets) needs only
+# these. requirements.txt stays the full list for the demo Dockerfile.
+dependencies = ["sqlglot", "requests"]
 
 [project.optional-dependencies]
+# retrieval/: embeddings and the faiss index ("rows from documents").
+rag = [
+    "langchain-core",
+    "langchain-community",
+    "sentence-transformers",
+    "FlagEmbedding==1.3.2",
+    "transformers==4.44.2",
+    "faiss-cpu",
+    "torch",
+    "accelerate",
+    "peft",
+]
+# api/: the demo gateway (it also imports retrieval/).
+api = [
+    "ap-management-strategy-query-source-decomposition[rag]",
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic",
+]
 test = ["httpx"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}

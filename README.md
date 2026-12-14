@@ -1,4 +1,37 @@
-# Demo Provenance LLM Gateway
+# ap-management strategy: query, source decomposition
+
+The library behind ap-management's **query strategy**: a question over one or more
+datasets becomes one SQL query, then a query plan (leaf tables, joins, post-operations)
+that ap-management turns into an AP. Cloned from Alessandra Cicciarelli's
+[demo_gateway_provenance](https://github.com/AleCicciarelli/demo_gateway_provenance)
+(history kept, remote `upstream`); MIT licence.
+
+```bash
+# Core: planning, matching, llm prompts, explanation helpers (sqlglot + requests only)
+pip install "ap-management-strategy-query-source-decomposition @ https://github.com/LIG-DAISY-MoMa/ap-management-strategy-query-source-decomposition/releases/download/v0.1.0/ap_management_strategy_query_source_decomposition-0.1.0-py3-none-any.whl"
+# Extras: [rag] (retrieval/: faiss, torch, embedding models), [api] (the demo gateway)
+```
+
+```python
+from gateway_provenance.planning.nl_to_sql import resolve_query
+from gateway_provenance.planning.planner import build_query_plan
+
+schema = {"f1__circuits": {"columns": ["circuitId", "name", "country"]}, ...}
+sql = resolve_query(question, schema, generate=my_llm)["sql"]  # generate: prompt -> text
+plan = build_query_plan(sql)  # plan.leaf_tasks, plan.joins, plan.post_ops
+```
+
+The import package keeps her name, `gateway_provenance`, so her later commits merge
+cleanly. Releases: push a tag `vX.Y.Z` matching `pyproject.toml`; the Library workflow
+checks the core wheel without extras and attaches it to a GitHub release. The two
+fine-tuned adapters under `models/` (`*.gguf`, Git LFS, used only by the demo's
+docker-compose) are not stored here: get them from the upstream repository.
+
+The rest of this file is the original demo documentation.
+
+---
+
+## Demo Provenance LLM Gateway
 
 The gateway answers queries over CSV datasets using a choice of source-backed RAG,
 direct source tables, and LLM-generated records. The browser shows the query plan,
