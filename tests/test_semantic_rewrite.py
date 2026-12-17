@@ -171,3 +171,83 @@ def test_rows_sharing_a_join_value_are_assessed_once_and_all_get_the_match(tmp_p
         {"name": "Silverstone", "country": "UK"}, {"name": "", "country": "USA"}]
     with (tmp_path / "circuits_countries.csv").open(encoding="utf-8") as f:
         assert sorted((r["idA"], r["idB"]) for r in csv.DictReader(f)) == [("c1", "k1"), ("c2", "k1"), ("c3", "k2")]
+
+
+def _rows_of(prompt):
+    left = json.loads(prompt.split("LEFT ROWS\n", 1)[1].split("\n\nRIGHT ROWS\n", 1)[0])
+    right = json.loads(prompt.split("\n\nRIGHT ROWS\n", 1)[1])
+    return left, right
+
+
+def _places(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "USA"},
+        {"circuits_rownum": "c2", "country": "US"},
+        {"circuits_rownum": "c3", "country": "Georgia"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "United States"},
+        {"countries_rownum": "k2", "name": "Georgia (country)"},
+        {"countries_rownum": "k3", "name": "Georgia (US state)"}])
+
+
+def test_many_to_one_refuses_a_value_naming_several_rows_but_lets_values_share_a_row(tmp_path):
+    _places(tmp_path)
+    partners = {"USA": ["United States"], "US": ["United States"], "Georgia": ["Georgia (country)", "Georgia (US state)"]}
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": rref, "reason": "same place", "decision": "match"}
+            for lref, l in left.items() for rref, r in right.items() if r["name"] in partners[l["country"]]]})
+
+    prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), model, cardinality="many_to_one")
+
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("c1", "k1"), ("c2", "k1")]
+    refused = [d for d in prepared["trace"]["audit"]["decisions"] if d["disposition"] == "cardinality_conflict"]
+    assert len(refused) == 2
+
+
+def _skips_the_second_row(prompt):
+    left, right = _rows_of(prompt)
+    first = next(iter(left))
+    return json.dumps({"decisions": [{"left_ref": first, "right_ref": next(iter(right)), "reason": "same", "decision": "match"}]})
+
+
+def test_a_row_still_skipped_after_the_retry_fails_the_run_by_default(tmp_path):
+    _places(tmp_path)
+    with pytest.raises(ValueError, match="after one retry"):
+        prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                               ["circuits.csv", "countries.csv"], str(tmp_path), _skips_the_second_row)
+
+
+def test_a_row_still_skipped_after_the_retry_can_be_unresolved(tmp_path):
+    _places(tmp_path)
+    prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), _skips_the_second_row,
+                                      unassessed="unresolved")
+
+    assert [r["idA"] for r in prepared["trace"]["mapping_rows"]] == ["c1"]
+    statuses = {a["left_ref"]: a["status"] for request in prepared["trace"]["audit"]["requests"]
+                for a in request.get("assessments") or []}
+    assert statuses == {"l0": "selected", "l1": "unresolved", "l2": "unresolved"}
+
+
+def test_the_unresolved_policy_also_holds_in_a_chain_of_joins(tmp_path):
+    """Three tables: the matched join goes through the sparse block matcher."""
+    _write(tmp_path / "f1__circuits.csv", [
+        {"f1__circuits_rownum": "c1", "country": "USA"}, {"f1__circuits_rownum": "c2", "country": "UK"}])
+    _write(tmp_path / "wiki__countries.csv", [{"wiki__countries_rownum": "k1", "name": "United States", "country_id": "Q30"}])
+    _write(tmp_path / "wiki__movie_countries.csv", [{"wiki__movie_countries_rownum": "m1", "movie_id": "Q1", "country_id": "Q30"}])
+    sql = ("SELECT c.country, COUNT(mc.movie_id) FROM f1__circuits AS c "
+           "LEFT JOIN wiki__countries AS co ON c.country = co.name "
+           "LEFT JOIN wiki__movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
+
+    prepared = prepare_semantic_joins(
+        sql, ["f1__circuits.csv", "wiki__countries.csv", "wiki__movie_countries.csv"], str(tmp_path),
+        _skips_the_second_row, match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0],
+        unassessed="unresolved", cardinality="many_to_one")
+
+    edge = prepared["trace"]["joins"][0]
+    assert [r["idA"] for r in edge["mapping_rows"]] == ["c1"]
+    assert edge["audit"]["requests"][-1]["assessments"][-1]["status"] == "unresolved"
