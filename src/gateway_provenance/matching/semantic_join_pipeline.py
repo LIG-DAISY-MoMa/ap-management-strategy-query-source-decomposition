@@ -17,6 +17,53 @@ from gateway_provenance.matching.semantic_matching import build_mapping
 from gateway_provenance.matching.semantic_block_matching import build_contextual_mapping
 from gateway_provenance.explanation.row_probability import PROBABILITY_COLUMN
 
+def _side_owner(side):
+    """The one table alias every column of a join side is qualified with, or None.
+
+    A side may be an expression over one table: `d.forename || ' ' || d.surname`,
+    `CAST(c.country AS TEXT)`. The matcher compares rows, not the expression, so the
+    expression only has to belong to one table.
+    """
+    owners = {column.table for column in side.find_all(exp.Column)}
+    return owners.pop() if len(owners) == 1 and "" not in owners else None
+
+
+def _side_name(side):
+    """How a join side is named in schema metadata: a column's name, or an expression
+    without its table qualifiers and outer brackets (`forename || ' ' || surname`)."""
+    while isinstance(side, exp.Paren):
+        side = side.this
+    if isinstance(side, exp.Column):
+        return side.name
+    side = side.copy()
+    for column in side.find_all(exp.Column):
+        column.set("table", None)
+    return side.sql()
+
+
+def _side_owners(equality):
+    return (_side_owner(equality.this), _side_owner(equality.expression))
+
+
+def _prefer_columns(equalities):
+    """A plain `a.x = b.y` wins over expression equalities: a join that has one keeps
+    being matched on it, the others staying exact conditions."""
+    plain = [e for e in equalities if isinstance(e.this, exp.Column) and isinstance(e.expression, exp.Column)]
+    return plain or equalities
+
+
+def _is_left_join(join):
+    return (join.args.get("side") or "").upper() == "LEFT"
+
+
+def _supported_join(join):
+    """INNER JOIN or LEFT [OUTER] JOIN ... ON. A LEFT JOIN keeps the left rows that match
+    nothing (a country with no movie), so its mapping join is a LEFT JOIN too."""
+    shape = ((join.args.get("side") or "").upper(), (join.args.get("kind") or "").upper())
+    return (shape in {("", ""), ("", "INNER"), ("LEFT", ""), ("LEFT", "OUTER")}
+            and not join.args.get("method") and not join.args.get("using"))
+
+
 # Pair-level validation is reused for each edge of a multi-table join chain.
 def inspect_semantic_join(sql: str):
     statements = sqlglot.parse(sql)
@@ -32,9 +79,8 @@ def inspect_semantic_join(sql: str):
     left, right = source.this, join.this
     if (not isinstance(right, exp.Table) or len(list(tree.find_all(exp.Table))) != 2
             or left.name == right.name or left.alias_or_name == right.alias_or_name
-            or join.args.get("side") or join.args.get("method") or join.args.get("using")
-            or join.args.get("kind", "").upper() not in ("", "INNER")):
-        raise ValueError("Semantic matching currently supports distinct tables joined by INNER JOIN ON only.")
+            or not _supported_join(join)):
+        raise ValueError("Semantic matching currently supports distinct tables joined by INNER or LEFT JOIN ON only.")
     predicates = []
     def flatten(node):
         if isinstance(node, exp.Paren):
@@ -45,9 +91,8 @@ def inspect_semantic_join(sql: str):
         else:
             predicates.append(node)
     flatten(join.args.get("on"))
-    candidates = [p for p in predicates if isinstance(p, exp.EQ)
-                  and isinstance(p.this, exp.Column) and isinstance(p.expression, exp.Column)
-                  and {p.this.table, p.expression.table} == {left.alias_or_name, right.alias_or_name}]
+    candidates = _prefer_columns([p for p in predicates if isinstance(p, exp.EQ)
+                                  and set(_side_owners(p)) == {left.alias_or_name, right.alias_or_name}])
     if len(candidates) != 1 or any(p is None or p.find(exp.Or) for p in predicates):
         raise ValueError("Semantic matching requires exactly one qualified cross-table equality; OR/composite joins are unsupported.")
     return tree, left, right, join, candidates[0]
@@ -105,6 +150,9 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
             continue
         aliases = {left.alias_or_name: left.name, right.alias_or_name: right.name}
         a, b = equality.this, equality.expression
+        # Evidence follows stored values only: an expression side has no column to index.
+        if not (isinstance(a, exp.Column) and isinstance(b, exp.Column)):
+            continue
         ta, tb = aliases[a.table], aliases[b.table]
         if (a.name not in source_columns.get(ta, [])
                 or b.name not in source_columns.get(tb, [])):
@@ -263,9 +311,9 @@ def join_match_definition(left, right, equality, schema_info=None):
     descriptions = []
     kind = "association"
     for source, target in (columns, columns[::-1]):
-        table = aliases[source.table]
-        target_name = aliases[target.table] + "." + target.name
-        spec = ((schema_info or {}).get(table, {}).get("relationship_descriptions") or {}).get(source.name)
+        table = aliases[_side_owner(source)]
+        target_name = aliases[_side_owner(target)] + "." + _side_name(target)
+        spec = ((schema_info or {}).get(table, {}).get("relationship_descriptions") or {}).get(_side_name(source))
         if not isinstance(spec, dict) or spec.get("target") != target_name:
             continue
         description = spec.get("description")
@@ -312,7 +360,8 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
     source_columns = source_backed_columns or {}
     join_columns = (replaced.this, replaced.expression)
     comparable_ids = all(
-        column.name.lower() != PROBABILITY_COLUMN
+        isinstance(column, exp.Column)
+        and column.name.lower() != PROBABILITY_COLUMN
         and column.name in identifier_fields([column.name], (schema_info or {}).get(aliases[column.table]))
         and column.name in source_columns.get(aliases[column.table], [])
         for column in join_columns
@@ -435,9 +484,11 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         replacement = exp.EQ(this=exp.column(right.name + "_rownum", table=right.alias_or_name),
                              expression=exp.column("idB", table=mapping_table, quoted=True))
         replaced.replace(replacement)
+        # A LEFT JOIN stays one: a left row with no match keeps its row, with NULLs.
         bridge = exp.Join(this=exp.Table(this=exp.to_identifier(mapping_table)),
                           on=exp.EQ(this=exp.column(left.name + "_rownum", table=left.alias_or_name),
-                                    expression=exp.column("idA", table=mapping_table, quoted=True)), kind="INNER")
+                                    expression=exp.column("idA", table=mapping_table, quoted=True)),
+                          **({"side": "LEFT"} if _is_left_join(join) else {"kind": "INNER"}))
         tree.set("joins", [bridge, join])
         trace.update(status="complete", rewritten_sql=tree.sql(), audit=audit,
                      mapping_csv=target.read_text(), mapping_rows=mapping_rows, accepted_count=audit["accepted_count"])
@@ -507,14 +558,13 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     # Validate every edge before making model requests or publishing mappings.
     for join in joins:
         right = join.this
-        equalities = [node for node in (join.args.get("on") or exp.Null()).find_all(exp.EQ)
-                      if isinstance(node.this, exp.Column) and isinstance(node.expression, exp.Column)
-                      and right.alias_or_name in {node.this.table, node.expression.table}
-                      and any(alias in aliases for alias in (node.this.table, node.expression.table))]
+        equalities = _prefer_columns([node for node in (join.args.get("on") or exp.Null()).find_all(exp.EQ)
+                                      if right.alias_or_name in _side_owners(node)
+                                      and any(alias in aliases for alias in _side_owners(node))])
         if len(equalities) != 1:
             raise ValueError("Each semantic join requires one qualified equality to an earlier table.")
         equality = equalities[0]
-        left_alias = next(alias for alias in (equality.this.table, equality.expression.table) if alias in aliases)
+        left_alias = next(alias for alias in _side_owners(equality) if alias in aliases)
         left = aliases[left_alias]
         if any(column.table and column.table not in {*aliases, right.alias_or_name}
                for column in join.args["on"].find_all(exp.Column)):

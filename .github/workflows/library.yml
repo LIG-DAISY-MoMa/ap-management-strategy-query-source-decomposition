@@ -24,6 +24,8 @@ jobs:
           python -m venv /tmp/core
           /tmp/core/bin/pip install dist/*.whl
           cd /tmp && /tmp/core/bin/python "$GITHUB_WORKSPACE/.github/check_core.py"
+      - name: Tests
+        run: pip install -e . pytest && pytest -q tests
       - name: Tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
