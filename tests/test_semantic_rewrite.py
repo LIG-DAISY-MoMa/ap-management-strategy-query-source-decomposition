@@ -363,3 +363,33 @@ def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path):
 
     assert "truncated" in prompts[0]
     assert prompts[0].count('"linked_from":') == MAX_EVIDENCE
+
+
+def _two_dutch_rows(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "Netherlands"}, {"circuits_rownum": "c2", "country": "USA"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "Kingdom of the Netherlands"},
+        {"countries_rownum": "k2", "name": "Netherlands"},
+        {"countries_rownum": "k3", "name": "United States"}])
+
+
+def _accepts_every_plausible_row(prompt):
+    left, right = _rows_of(prompt)
+    partners = {"Netherlands": {"Kingdom of the Netherlands", "Netherlands"}, "USA": {"United States"}}
+    return json.dumps({"decisions": [
+        {"left_ref": l, "right_ref": r, "reason": "same country", "decision": "match"}
+        for l, lrow in left.items() for r, rrow in right.items() if rrow["name"] in partners[lrow["country"]]]})
+
+
+@pytest.mark.parametrize("prefer, expected", [(True, [("c1", "k2"), ("c2", "k3")]), (False, [("c2", "k3")])])
+def test_a_value_matched_to_several_rows_keeps_the_one_named_like_it(tmp_path, prefer, expected):
+    _two_dutch_rows(tmp_path)
+    prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), _accepts_every_plausible_row,
+                                      cardinality="many_to_one", prefer_same_value=prefer)
+
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == expected
+    dispositions = sorted(d["disposition"] for d in prepared["trace"]["audit"]["decisions"])
+    assert dispositions == (["match", "match", "same_value_preferred"] if prefer
+                            else ["cardinality_conflict", "cardinality_conflict", "match"])

@@ -435,7 +435,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            matching_context=None, context_tokens=None, schema_info=None, publication_dir=None,
                            group_by_join_value=False, cardinality="many_to_many", unassessed="fail",
-                           candidates=None):
+                           candidates=None, prefer_same_value=False):
     """Publish the bridge only after a complete matching run. Never overwrite sources.
 
     group_by_join_value: the left rows sharing a join value are assessed once (see
@@ -559,6 +559,9 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         definition = join_match_definition(left, right, replaced, schema_info)
         matcher = build_contextual_mapping if matching_context is not None else build_mapping
         options = {}
+        if prefer_same_value:
+            sides = {_side_owner(side): [c.name for c in side.find_all(exp.Column)] for side in join_columns}
+            options["same_value"] = (sides.get(left.alias_or_name), sides.get(right.alias_or_name))
         if candidates is not None:
             # Candidate blocks exist in the sparse matcher only.
             matcher = build_sparse_block_mapping
@@ -628,7 +631,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            llm_tables=None, validate_only=False, context_tokens=None, schema_info=None,
                            match_edge=None, group_by_join_value=False, cardinality="many_to_many",
-                           unassessed="fail", candidates=None):
+                           unassessed="fail", candidates=None, prefer_same_value=False):
     """Rewrite supported inner-join chains, preserving joins backed by real IDs.
 
     match_edge(left_table, right_table), when given, says which joins to match: the others
@@ -640,6 +643,9 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     "unresolved"): see `build_mapping`.
     candidates(left_table, right_table, left_rows, right_rows): the right rows each left row
     is compared with (see `build_sparse_block_mapping`); None compares all pairs, as before.
+    prefer_same_value: when the model matches a left value with several right rows and the
+    cardinality refuses that, keep the one row whose join value equals the left value (case
+    ignored), if exactly one does, instead of refusing them all. Off: all refused, as before.
     """
     def wanted(a, b):
         return ((llm_tables is None or a in llm_tables or b in llm_tables)
@@ -674,7 +680,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             max_output_tokens=max_output_tokens, source_context=source_context,
             context_tokens=context_tokens, schema_info=schema_info,
             group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-                    candidates=candidates)
+                    candidates=candidates, prefer_same_value=prefer_same_value)
     if any(not c.table and c.name.lower() in {"ida", "idb"} for c in tree.find_all(exp.Column)):
         raise ValueError("Qualify idA/idB columns before semantic rewriting.")
     aliases = {tables[0].alias_or_name: tables[0]}
@@ -773,7 +779,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                     matching_context=contexts.get(id(join)), context_tokens=context_tokens,
                     schema_info=schema_info, publication_dir=staging,
                     group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-                    candidates=candidates)
+                    candidates=candidates, prefer_same_value=prefer_same_value)
                 trace = prepared["trace"]
                 traces.append(trace)
                 active_trace = None

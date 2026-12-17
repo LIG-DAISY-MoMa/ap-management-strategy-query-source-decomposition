@@ -222,6 +222,35 @@ def cardinality_conflict(cardinality, left_count, right_count):
             or (cardinality == "one_to_one" and right_count > 1))
 
 
+def same_value_preferred(matches, left_of, right_of, same_value, cardinality):
+    """Pair ids to drop so a left row matched to several right rows keeps the one whose join
+    value equals its own (case and outer spaces ignored), when exactly one does.
+
+    same_value is (left columns, right columns): a side made of several columns compares their
+    values joined by spaces. left_of(decision) -> (left id, attributes), right_of(decision) ->
+    attributes. Nothing is dropped under many_to_many, which refuses no several matches.
+    """
+    if not same_value or cardinality == "many_to_many":
+        return set()
+    left_columns, right_columns = same_value
+
+    def text(attributes, columns):
+        if not columns or not all(column in attributes for column in columns):
+            return None
+        return " ".join(str(attributes[column]).strip() for column in columns).casefold() or None
+
+    by_left = {}
+    for decision in matches:
+        by_left.setdefault(left_of(decision)[0], []).append(decision)
+    dropped = set()
+    for decisions in by_left.values():
+        value = text(left_of(decisions[0])[1], left_columns) if len(decisions) > 1 else None
+        same = [d for d in decisions if value and text(right_of(d), right_columns) == value]
+        if len(same) == 1:
+            dropped |= {d["pair_id"] for d in decisions if d is not same[0]}
+    return dropped
+
+
 def unresolved_coverage(exc):
     """After the retry, the rows the answer still skipped are unresolved; its other
     decisions and assessments stand."""
@@ -351,6 +380,7 @@ def build_mapping(
     request_started: Callable[[dict], None] | None = None,
     matching_context: Callable[[list[dict]], dict] | None = None,
     candidate_filter: Callable | None = None,
+    same_value: tuple[list[str], list[str]] | None = None,
 ) -> dict:
     """Compare all pairs using row blocks by default; retain legacy pair batching.
 
@@ -596,13 +626,20 @@ def build_mapping(
             audit["status"] = "dry_run"
         else:
             matches = [d for d in audit["decisions"] if d["decision"] == "match"]
+            pairs_by_id = {pair["pair_id"]: pair for pair in pairs}
+            dropped = same_value_preferred(
+                matches, lambda d: (identities[d["pair_id"]]["idA"], pairs_by_id[d["pair_id"]]["left"]),
+                lambda d: pairs_by_id[d["pair_id"]]["right"], same_value, cardinality)
+            matches = [d for d in matches if d["pair_id"] not in dropped]
             left_counts = Counter(identities[d["pair_id"]]["idA"] for d in matches)
             right_counts = Counter(identities[d["pair_id"]]["idB"] for d in matches)
             accepted = []
             accepted_pairs = []
-            pairs_by_id = {pair["pair_id"]: pair for pair in pairs}
             for decision in audit["decisions"]:
                 ids = identities[decision["pair_id"]]
+                if decision["pair_id"] in dropped:
+                    decision["disposition"] = "same_value_preferred"
+                    continue
                 conflict = (decision["decision"] == "match" and cardinality_conflict(
                     cardinality, left_counts[ids["idA"]], right_counts[ids["idB"]]))
                 decision["disposition"] = "cardinality_conflict" if conflict else decision["decision"]
