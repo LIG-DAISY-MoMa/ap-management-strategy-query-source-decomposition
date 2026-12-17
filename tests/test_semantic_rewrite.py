@@ -374,22 +374,35 @@ def _two_dutch_rows(tmp_path):
         {"countries_rownum": "k3", "name": "United States"}])
 
 
-def _accepts_every_plausible_row(prompt):
-    left, right = _rows_of(prompt)
+def _accepts_every_plausible_row(tie_choice):
+    """Matches Netherlands with both Dutch rows; the tie-break answers with the row named
+    `tie_choice` (None: cannot tell)."""
     partners = {"Netherlands": {"Kingdom of the Netherlands", "Netherlands"}, "USA": {"United States"}}
-    return json.dumps({"decisions": [
-        {"left_ref": l, "right_ref": r, "reason": "same country", "decision": "match"}
-        for l, lrow in left.items() for r, rrow in right.items() if rrow["name"] in partners[lrow["country"]]]})
+
+    def model(prompt):
+        if "A left row names at most one right row" in prompt:
+            right = json.loads(prompt.split("RIGHT ROWS\n", 1)[1].split("\n\nAnswer with JSON", 1)[0])
+            choice = next((ref for ref, row in right.items() if row["name"] == tie_choice), None)
+            return json.dumps({"choice": choice, "reason": "the country itself"})
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [
+            {"left_ref": l, "right_ref": r, "reason": "same country", "decision": "match"}
+            for l, lrow in left.items() for r, rrow in right.items() if rrow["name"] in partners[lrow["country"]]]})
+    return model
 
 
-@pytest.mark.parametrize("prefer, expected", [(True, [("c1", "k2"), ("c2", "k3")]), (False, [("c2", "k3")])])
-def test_a_value_matched_to_several_rows_keeps_the_one_named_like_it(tmp_path, prefer, expected):
+@pytest.mark.parametrize("tie_break, choice, expected, dispositions", [
+    # Not the row with the same name: the model chooses (here the kingdom, to show it).
+    (True, "Kingdom of the Netherlands", [("c1", "k1"), ("c2", "k3")], ["match", "match", "tie_break_dropped"]),
+    (True, None, [("c2", "k3")], ["cardinality_conflict", "cardinality_conflict", "match"]),
+    (False, "Netherlands", [("c2", "k3")], ["cardinality_conflict", "cardinality_conflict", "match"]),
+])
+def test_a_value_matched_to_several_rows_is_settled_by_one_more_question(tmp_path, tie_break, choice, expected, dispositions):
     _two_dutch_rows(tmp_path)
     prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
-                                      ["circuits.csv", "countries.csv"], str(tmp_path), _accepts_every_plausible_row,
-                                      cardinality="many_to_one", prefer_same_value=prefer)
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), _accepts_every_plausible_row(choice),
+                                      cardinality="many_to_one", tie_break=tie_break)
 
     assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == expected
-    dispositions = sorted(d["disposition"] for d in prepared["trace"]["audit"]["decisions"])
-    assert dispositions == (["match", "match", "same_value_preferred"] if prefer
-                            else ["cardinality_conflict", "cardinality_conflict", "match"])
+    assert sorted(d["disposition"] for d in prepared["trace"]["audit"]["decisions"]) == dispositions
+    assert len(prepared["trace"]["audit"].get("tie_breaks", [])) == (1 if tie_break else 0)
