@@ -142,3 +142,32 @@ def test_only_the_joins_the_caller_asks_for_are_matched(tmp_path):
     assert [j.this.name for j in joins] == ["f1__circuits_wiki__countries", "wiki__countries", "wiki__movie_countries"]
     assert joins[2].args["on"].sql() == "co.country_id = mc.country_id"
     assert len(calls) == 1
+
+
+def test_rows_sharing_a_join_value_are_assessed_once_and_all_get_the_match(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "name": "Watkins Glen", "country": "USA"},
+        {"circuits_rownum": "c2", "name": "Indianapolis", "country": "USA"},
+        {"circuits_rownum": "c3", "name": "Silverstone", "country": "UK"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "United States"},
+        {"countries_rownum": "k2", "name": "United Kingdom"}])
+    spelled = {"USA": "United States", "UK": "United Kingdom"}
+    seen = []
+
+    def model(prompt):
+        left = json.loads(prompt.split("LEFT ROWS\n", 1)[1].split("\n\nRIGHT ROWS\n", 1)[0])
+        right = json.loads(prompt.split("\n\nRIGHT ROWS\n", 1)[1])
+        seen.extend(left.values())
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": next(r for r, row in right.items() if row["name"] == spelled[l["country"]]),
+             "reason": "same country", "decision": "match"} for lref, l in left.items()]})
+
+    prepare_semantic_joins("SELECT c.name FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                           ["circuits.csv", "countries.csv"], str(tmp_path), model, group_by_join_value=True)
+
+    # "USA" once, with only what its circuits share; "UK" keeps its whole row.
+    assert sorted(seen, key=lambda r: r["country"]) == [
+        {"name": "Silverstone", "country": "UK"}, {"name": "", "country": "USA"}]
+    with (tmp_path / "circuits_countries.csv").open(encoding="utf-8") as f:
+        assert sorted((r["idA"], r["idB"]) for r in csv.DictReader(f)) == [("c1", "k1"), ("c2", "k1"), ("c3", "k2")]
