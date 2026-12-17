@@ -521,8 +521,18 @@ def _publish_semantic_mappings(staging, bucket, filenames):
 
 def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, delimiter=",", event=None,
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
-                           llm_tables=None, validate_only=False, context_tokens=None, schema_info=None):
-    """Rewrite supported inner-join chains, preserving joins backed by real IDs."""
+                           llm_tables=None, validate_only=False, context_tokens=None, schema_info=None,
+                           match_edge=None):
+    """Rewrite supported inner-join chains, preserving joins backed by real IDs.
+
+    match_edge(left_table, right_table), when given, says which joins to match: the others
+    keep their exact join (a join inside one dataset, on its own keys) and can still give
+    evidence to the matched ones. None matches every join, as before.
+    """
+    def wanted(a, b):
+        return ((llm_tables is None or a in llm_tables or b in llm_tables)
+                and (match_edge is None or match_edge(a, b)))
+
     statements = sqlglot.parse(sql_query)
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         raise ValueError("Semantic rewriting requires one SELECT.")
@@ -543,7 +553,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             or len({table.alias_or_name for table in tables}) != len(tables)):
         raise ValueError("Semantic rewriting requires distinct base tables and aliases.")
     # Keep the existing two-table trace format for compatibility.
-    if len(tables) == 2 and (llm_tables is None or any(t.name in llm_tables for t in tables)):
+    if len(tables) == 2 and wanted(tables[0].name, tables[1].name):
         if validate_only:
             inspect_semantic_join(sql_query)
             return {"validated": True}
@@ -592,8 +602,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     if validate_only:
         return {"validated": True}
     traces, rewritten_joins, files, mapping_columns = [], [], list(csv_files), {}
-    eligible = [edge for edge in edges if llm_tables is None
-                or edge[2].name in llm_tables or edge[3].name in llm_tables]
+    eligible = [edge for edge in edges if wanted(edge[2].name, edge[3].name)]
     published = False
     active_trace = None
 
@@ -628,7 +637,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     with tempfile.TemporaryDirectory(prefix="semantic_staging_", dir=bucket_dir) as staging:
         try:
             for join, equality, left, right, pair in edges:
-                if llm_tables is not None and left.name not in llm_tables and right.name not in llm_tables:
+                if not wanted(left.name, right.name):
                     rewritten_joins.append(join)
                     continue
 

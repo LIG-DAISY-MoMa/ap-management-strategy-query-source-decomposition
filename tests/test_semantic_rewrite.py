@@ -117,3 +117,28 @@ def test_a_left_join_on_an_expression_is_rewritten_through_the_mapping(tmp_path)
     with (tmp_path / "drivers_people.csv").open(encoding="utf-8") as f:
         mapping = list(csv.DictReader(f))
     assert [(r["idA"], r["idB"]) for r in mapping] == [("d1", "p1")]
+
+
+def test_only_the_joins_the_caller_asks_for_are_matched(tmp_path):
+    """A join inside one dataset (on its own keys) stays exact; the join between the two
+    datasets goes through a mapping."""
+    _write(tmp_path / "f1__circuits.csv", [{"f1__circuits_rownum": "c1", "country": "UK"}])
+    _write(tmp_path / "wiki__countries.csv", [{"wiki__countries_rownum": "k1", "name": "United Kingdom", "country_id": "Q145"}])
+    _write(tmp_path / "wiki__movie_countries.csv", [{"wiki__movie_countries_rownum": "m1", "movie_id": "Q1", "country_id": "Q145"}])
+    calls = []
+
+    def model(prompt):
+        calls.append(prompt)
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same country", "decision": "match"}]})
+
+    sql = ("SELECT c.country, COUNT(mc.movie_id) FROM f1__circuits AS c "
+           "LEFT JOIN wiki__countries AS co ON c.country = co.name "
+           "LEFT JOIN wiki__movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
+    prepared = prepare_semantic_joins(
+        sql, ["f1__circuits.csv", "wiki__countries.csv", "wiki__movie_countries.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0])
+
+    joins = sqlglot.parse_one(prepared["sql_query"]).args["joins"]
+    assert [j.this.name for j in joins] == ["f1__circuits_wiki__countries", "wiki__countries", "wiki__movie_countries"]
+    assert joins[2].args["on"].sql() == "co.country_id = mc.country_id"
+    assert len(calls) == 1
