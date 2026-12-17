@@ -30,8 +30,9 @@ def _side_owner(side):
 
 def _side_name(side):
     """How a join side is named in schema metadata: a column's name, or an expression
-    without its table qualifiers and outer brackets (`forename || ' ' || surname`)."""
-    while isinstance(side, exp.Paren):
+    without its table qualifiers (`forename || ' ' || surname`). Outer brackets and casts
+    are dropped: `CAST(c.country AS TEXT)` is `country`."""
+    while isinstance(side, (exp.Paren, exp.Cast)):
         side = side.this
     if isinstance(side, exp.Column):
         return side.name
@@ -335,8 +336,41 @@ def _group_rows(path, key, by, fields, folder):
     return target, {members[0][key]: [m[key] for m in members] for members in groups.values()}
 
 
+# The question of an identity join found from semantic types (see join_match_definition).
+# Measured 2026-12-17 against wordings without the rejection rule: a value whose name is also
+# the name of something broader or former ("China", a cultural region, against the People's
+# Republic of China) was matched to it or to both.
+IDENTITY_QUESTION = (
+    "Determine which {right} record names the same {kind} as each {left} record: {left_side} "
+    "against {right_side}. A candidate whose own description presents it as something other "
+    "than a {kind} as it is today (something broader or narrower, a former or historical one, "
+    "or another kind of thing) is a different thing that shares the name: reject it, and when "
+    "several candidates share the name select only the one that is a {kind} today, using the "
+    "other facts in the descriptions to tell records apart. The same {kind} may be written in "
+    "different forms (official or short name, other spelling): accept that variant."
+)
+
+
+def _side_type(table_info, side):
+    """The semantic type every column of a join side has in `semantic_types`, and their
+    `descriptions`; None when there is none, several, or the side is an identifier (a key
+    says nothing about what it names)."""
+    columns = [column.name for column in side.find_all(exp.Column)]
+    types = {name.lower(): value for name, value in (table_info.get("semantic_types") or {}).items()}
+    notes = {name.lower(): value for name, value in (table_info.get("descriptions") or {}).items()}
+    found = {types.get(column.lower()) for column in columns}
+    if len(found) != 1 or None in found or identifier_fields(columns, table_info):
+        return None, ""
+    described = dict.fromkeys(notes[c.lower()].strip().rstrip(".") for c in columns if notes.get(c.lower()))
+    return found.pop(), "; ".join(described)
+
+
 def join_match_definition(left, right, equality, schema_info=None):
-    """Describe edge meaning from schema metadata, never from stored source rows."""
+    """Describe edge meaning from schema metadata, never from stored source rows.
+
+    Without a relationship description, two sides of one semantic type (`semantic_types`
+    in schema_info: "country name" with "country name") are an identity.
+    """
     aliases = {table.alias_or_name: table.name for table in (left, right)}
     columns = (equality.this, equality.expression)
     descriptions = []
@@ -355,6 +389,15 @@ def join_match_definition(left, right, equality, schema_info=None):
         descriptions.append((spec["kind"], description.strip()))
     if len(set(descriptions)) > 1:
         raise ValueError("Conflicting schema relationship descriptions for " + equality.sql())
+    if not descriptions and schema_info:
+        # Left table's side first.
+        sides = sorted(columns, key=lambda side: _side_owner(side) != left.alias_or_name)
+        typed = [(aliases[_side_owner(side)], _side_name(side),
+                  *_side_type(schema_info.get(aliases[_side_owner(side)]) or {}, side)) for side in sides]
+        if typed[0][2] and typed[0][2] == typed[1][2]:
+            named = [f"{table}.{name}" + (f" ({note})" if note else "") for table, name, _, note in typed]
+            descriptions.append(("identity", IDENTITY_QUESTION.format(
+                left=left.name, right=right.name, kind=typed[0][2], left_side=named[0], right_side=named[1])))
     if descriptions:
         kind, question = descriptions[0]
     else:
