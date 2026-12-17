@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 # merge without renaming every import.
 [project]
 name = "ap-management-strategy-query-source-decomposition"
-version = "0.2.0"
+version = "0.2.1"
 description = "Query planning and source decomposition for ap-management's query strategy (from demo_gateway_provenance)"
 requires-python = ">=3.10"
 license = {text = "MIT"}

@@ -7,7 +7,7 @@ import pytest
 import sqlglot
 
 from gateway_provenance.matching.semantic_join_pipeline import (
-    join_match_definition, prepare_semantic_joins, validate_semantic_query)
+    MAX_EVIDENCE, join_match_definition, prepare_semantic_joins, validate_semantic_query)
 
 ACCEPTED = [
     # A LEFT JOIN keeps the left rows that match nothing (a country with no movie).
@@ -337,3 +337,29 @@ def test_a_written_relationship_description_wins_over_types():
         "target": "countries.name", "kind": "association", "description": "Where the circuit is."}}}}
     definition = _definition("SELECT 1 FROM circuits AS c JOIN countries AS co ON c.country = co.name", info)
     assert definition.startswith("Relationship type: association.") and "Where the circuit is." in definition
+
+
+def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path):
+    """A country linked to every one of its movies must not blow the prompt budget alone."""
+    _write(tmp_path / "f1__circuits.csv", [{"f1__circuits_rownum": "c1", "country": "USA"}])
+    _write(tmp_path / "wiki__countries.csv", [{"wiki__countries_rownum": "k1", "name": "United States", "country_id": "Q30"}])
+    _write(tmp_path / "wiki__movie_countries.csv", [
+        {"wiki__movie_countries_rownum": f"m{i}", "movie_id": f"Q{i}", "country_id": "Q30"} for i in range(100)])
+    sql = ("SELECT c.country, COUNT(mc.movie_id) FROM f1__circuits AS c "
+           "JOIN wiki__countries AS co ON c.country = co.name "
+           "JOIN wiki__movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": r, "reason": "same", "decision": "match"}
+                                         for l in left for r in right]})
+
+    prepare_semantic_joins(
+        sql, ["f1__circuits.csv", "wiki__countries.csv", "wiki__movie_countries.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0],
+        source_backed_columns={"wiki__countries": ["country_id"], "wiki__movie_countries": ["country_id"]})
+
+    assert "truncated" in prompts[0]
+    assert prompts[0].count('"linked_from":') == MAX_EVIDENCE
