@@ -32,6 +32,13 @@ from gateway_provenance.explanation.row_probability import resolve_row_probabili
 from gateway_provenance.retrieval.faiss_index_manager import FaissIndexManager
 from gateway_provenance.pipelines.iterative_join_pipeline import run_iterative_join_pipeline
 from gateway_provenance.llm.prompt import build_iterative_join_leaf_prompt, build_leaf_prompt, required_leaf_columns
+from gateway_provenance.llm.internal_knowledge import (
+    confidence_prompt,
+    confidence_retry_suffix,
+    extract_json_array_text,
+    parse_confidence,
+    parse_internal_rows,
+)
 from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_prompt,
     build_internal_knowledge_question,
@@ -1181,27 +1188,7 @@ def _is_valid_json_array(text: str) -> Tuple[bool, Optional[str]]:
     except Exception as e:
         return False, str(e)
 
-def _extract_json_array_text(text: str) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Return the first JSON array embedded in text.
-    Models sometimes prepend a short sentence before the requested JSON; the
-    evaluator should still parse the array when it is otherwise valid.
-    """
-    decoder = json.JSONDecoder()
-    first_error: Optional[str] = None
-    for start, char in enumerate(text):
-        if char != "[":
-            continue
-        try:
-            obj, end = decoder.raw_decode(text[start:])
-        except json.JSONDecodeError as exc:
-            if first_error is None:
-                first_error = str(exc)
-            continue
-        if isinstance(obj, list):
-            return text[start : start + end], None
-
-    return None, first_error or "No JSON array found in model output"
+_extract_json_array_text = extract_json_array_text
 
 def _call_model_with_retry(
     ollama_model: str,
@@ -2995,32 +2982,7 @@ def _run_llm_internal_query(
     output_columns = internal_knowledge_output_columns(output_columns)
 
     def parse_plain_results(text: str) -> List[Dict[str, Any]]:
-        array_text, extraction_error = _extract_json_array_text(text)
-        if array_text is None:
-            raise ValueError(f"Invalid JSON: {extraction_error}")
-        value = json.loads(array_text)
-        if not isinstance(value, list):
-            raise ValueError("Model output is not a JSON array")
-        for index, row in enumerate(value):
-            if not isinstance(row, dict):
-                raise ValueError(f"Item {index} is not a result-row object")
-            row = normalize_internal_result_id(row, index)
-            value[index] = row
-            if output_columns is not None and output_columns:
-                if set(row) != {"id", *output_columns}:
-                    raise ValueError(f"Item {index} must contain only id and required columns {output_columns}")
-        # Synthetic IDs do not make repeated LLM facts independent evidence.
-        # Deduplicate before confidence assessment, CSV export, and matching.
-        unique_rows = []
-        seen = set()
-        for row in value:
-            attributes = {key: item for key, item in row.items() if key != "id"}
-            signature = json.dumps(attributes, sort_keys=True, ensure_ascii=False)
-            if signature in seen:
-                continue
-            seen.add(signature)
-            unique_rows.append({**row, "id": len(unique_rows) + 1})
-        return unique_rows
+        return parse_internal_rows(text, output_columns)
 
     def validate(text: str) -> Tuple[bool, Optional[str]]:
         try:
@@ -3101,36 +3063,7 @@ def _assess_llm_internal_confidence(
     generation_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     def parse_assessment(text: str) -> Dict[str, Any]:
-        decoder = json.JSONDecoder()
-        for start, char in enumerate(text):
-            if char != "{":
-                continue
-            try:
-                value, _ = decoder.raw_decode(text[start:])
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(value, dict):
-                continue
-            level = str(value.get("level") or "").strip().lower()
-            reason = str(value.get("reason") or "").strip()
-            rows = value.get("row_assessments")
-            if level not in {"low", "medium", "high"} or not reason:
-                continue
-            if not isinstance(rows, list) or len(rows) != len(generated_output):
-                continue
-            normalized_rows = []
-            for index, row in enumerate(rows, start=1):
-                if not isinstance(row, dict):
-                    break
-                row_level = str(row.get("level") or "").strip().lower()
-                row_reason = str(row.get("reason") or "").strip()
-                if (type(row.get("row_index")) is not int or row["row_index"] != index
-                        or row_level not in {"low", "medium", "high"} or not row_reason):
-                    break
-                normalized_rows.append({"row_index": index, "level": row_level, "reason": row_reason})
-            else:
-                return {"level": level, "reason": reason, "row_assessments": normalized_rows}
-        raise ValueError("Expected block level/reason and one row_assessment per output row, in order, with row_index starting at 1 and level/reason")
+        return parse_confidence(text, len(generated_output))
 
     def validate_assessment(text: str) -> Tuple[bool, Optional[str]]:
         try:
@@ -3139,55 +3072,7 @@ def _assess_llm_internal_confidence(
         except ValueError as exc:
             return False, str(exc)
 
-    assessment_prompt = f"""
-You are assessing the confidence of an answer produced only from an LLM's
-internal knowledge. Evaluate the generated data itself; you do not have access
-to retrieval evidence or the source database.
-
-Interpret the question using the knowledge domain, requested attributes, and
-constraints in the original generation prompt below. That prompt is reference
-context; follow the assessment output format specified here.
-Do not claim that a domain is missing when it is supplied in that context.
-
-Assess both the entire answer block and each individual result row.
-For each assessment assign one level:
-- high: the generated data contains stable, well-known facts and is internally
-  consistent and specific;
-- medium: the answer is plausible and mostly consistent, but some values,
-  completeness may be uncertain;
-- low: the answer appears guessed, contains instance-specific facts that cannot
-  be verified from internal knowledge, is inconsistent, or lacks adequate
-  support.
-
-An empty result may be rated high only when abstaining is clearly more reliable
-than inventing unavailable instance data, or the stated constraints clearly
-exclude all entities. An empty answer to a request for known public entities in
-a specified domain is incomplete and should be rated low when examples are known.
-A broad listing request does not require an unstated season, year, or event.
-This is a self-assessment, not an
-externally verified probability.
-
-Judge each row on its own factual correctness and relevance. Judge the block
-also on completeness and consistency across rows; do not simply average row ratings.
-Synthetic IDs are row labels, not factual claims.
-Include exactly one row assessment per generated output item, in the same order.
-There are {len(generated_output)} generated output items; return exactly {len(generated_output)} row assessments.
-Use row_index 1, 2, 3, ... to identify positions, regardless of any ID in the data.
-For an empty answer, return an empty row_assessments list and still assess the block.
-
-Return ONLY this JSON object (level and reason describe the whole block):
-{{"level":"low|medium|high","reason":"one concise sentence",
-  "row_assessments":[{{"row_index":1,"level":"low|medium|high","reason":"one concise sentence"}}]}}
-
-QUESTION:
-{question}
-
-ORIGINAL GENERATION PROMPT (reference context):
-{generation_prompt or "Not supplied; assess only the question and output provided."}
-
-GENERATED OUTPUT:
-{json.dumps(generated_output, ensure_ascii=False)}
-"""
+    assessment_prompt = confidence_prompt(question, generated_output, generation_prompt)
     assessment_error = None
     try:
         raw_assessment = _call_model_with_retry(
@@ -3197,11 +3082,7 @@ GENERATED OUTPUT:
             provider=provider,
             max_tries=2,
             validator=validate_assessment,
-            retry_suffix=(
-                "Return ONLY one JSON object with level, reason, and row_assessments. "
-                f"Include exactly {len(generated_output)} assessments, one per output row in order, with row_index starting at 1, "
-                "level (low, medium, or high), and a nonempty reason."
-            ),
+            retry_suffix=confidence_retry_suffix(len(generated_output)),
             status_event=status_event,
         )
         assessment = parse_assessment(raw_assessment)

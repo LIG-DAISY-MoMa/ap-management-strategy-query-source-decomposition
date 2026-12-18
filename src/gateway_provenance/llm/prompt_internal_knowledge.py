@@ -148,10 +148,9 @@ def normalize_internal_result_id(row: dict, index: int) -> dict:
 
 
 def uses_plain_internal_results(domain: str) -> bool:
-    return domain.strip().lower() in {
-        "relf", "relf1", "rel-f1", "f1", "formula1", "formula-1",
-        "rel_arxiv", "rel-arxiv", "relarxiv",
-    }
+    """Plain rows (one object per entity) for every domain but TPC-H, whose prompt asks for
+    results with their provenance."""
+    return domain.strip().lower() not in {"tpch", "tpc-h"}
 
 
 def get_internal_knowledge_prompt_template(domain: str) -> str:
@@ -162,7 +161,12 @@ def get_internal_knowledge_prompt_template(domain: str) -> str:
         return PROMPT_TPCH_INTERNAL_KNOWLEDGE_TEMPLATE
     if normalized in {"rel_arxiv", "rel-arxiv", "relarxiv"}:
         return PROMPT_RELARXIV_INTERNAL_KNOWLEDGE_TEMPLATE
-    raise ValueError(f"Unsupported internal-knowledge prompt domain: {domain}")
+    if not domain.strip():
+        raise ValueError("An internal-knowledge prompt needs a knowledge domain")
+    # Any other domain is described by the caller ("Formula 1 circuits", "movies").
+    # Braces doubled: the template is formatted with the question afterwards.
+    described = " ".join(domain.split()).replace("{", "{{").replace("}", "}}")
+    return _PLAIN_INTERNAL_KNOWLEDGE_TEMPLATE.replace("{knowledge_domain}", described)
 
 
 def internal_knowledge_output_columns(columns: list[str] | None) -> list[str] | None:

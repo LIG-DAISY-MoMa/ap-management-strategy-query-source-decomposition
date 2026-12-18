@@ -406,3 +406,57 @@ def test_a_value_matched_to_several_rows_is_settled_by_one_more_question(tmp_pat
     assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == expected
     assert sorted(d["disposition"] for d in prepared["trace"]["audit"]["decisions"]) == dispositions
     assert len(prepared["trace"]["audit"].get("tie_breaks", [])) == (1 if tie_break else 0)
+
+
+# L11, L12: rows from model memory for any domain, without the demo gateway.
+
+from gateway_provenance.explanation.row_probability import resolve_row_probabilities
+from gateway_provenance.llm.internal_knowledge import assess_internal_rows, generate_internal_rows
+from gateway_provenance.llm.prompt_internal_knowledge import (
+    build_internal_knowledge_prompt,
+    uses_plain_internal_results,
+)
+
+
+def test_any_domain_gets_the_plain_internal_knowledge_prompt():
+    prompt = build_internal_knowledge_prompt("Racing {circuits}", "How long is Monza?", ["name", "length_km"])
+    assert "KNOWLEDGE DOMAIN:\nRacing {circuits}" in prompt and "name, length_km" in prompt
+    assert uses_plain_internal_results("Racing circuits") and not uses_plain_internal_results("tpch")
+    with pytest.raises(ValueError):
+        build_internal_knowledge_prompt("  ", "q")
+
+
+def test_rows_from_memory_are_parsed_rated_and_given_a_probability():
+    answers = iter([
+        "Here: not json",  # read again with the retry reminder
+        '[{"name": "Monza", "length_km": 5.793}, {"name": "Monza", "length_km": 5.793},'
+        ' {"name": "Imola", "length_km": 4.9}]',
+        '{"level": "high", "reason": "well known", "row_assessments": ['
+        '{"row_index": 1, "level": "high", "reason": "official length"},'
+        '{"row_index": 2, "level": "low", "reason": "rounded"}]}',
+    ])
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    rows, prompt = generate_internal_rows("How long is each circuit?", "Formula 1 circuits",
+                                          ["name", "length_km"], model)
+    assert rows == [{"id": 1, "name": "Monza", "length_km": 5.793}, {"id": 2, "name": "Imola", "length_km": 4.9}]
+    assert "REMINDER" in prompts[1]
+    rating = assess_internal_rows("How long is each circuit?", rows, model, generation_prompt=prompt)
+    assert [a["level"] for a in rating["row_assessments"]] == ["high", "low"]
+
+    leaf = {"table_name": "lengths", "pipeline": "llm-internal", "parsed_output": [
+        {"row_id": f"lengths_{r['id']}", "values": r,
+         "confidence_annotations": [{"type": "llm_row_confidence", **a}]}
+        for r, a in zip(rows, rating["row_assessments"])]}
+    assert [s["probability"] for s in resolve_row_probabilities([leaf]).values()] == [0.9, 0.3]
+
+
+def test_an_unreadable_answer_gives_no_rows_and_no_rating():
+    rows, _ = generate_internal_rows("q", "movies", ["title"], lambda prompt: "no idea")
+    assert rows == []
+    rating = assess_internal_rows("q", [{"id": 1, "title": "Jaws"}], lambda prompt: "{}")
+    assert rating["level"] == "unknown" and rating["row_assessments"] == []
