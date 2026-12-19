@@ -1,0 +1,126 @@
+"""The semantic join rewriter on the query shapes an LLM query writer gives: LEFT JOIN, and a
+join side that is an expression over one table (casts, concatenations, lower)."""
+import csv
+import json
+
+import pytest
+import sqlglot
+
+from gateway_provenance.matching.semantic_join_pipeline import (
+    join_match_definition, prepare_semantic_joins, validate_semantic_query)
+
+ACCEPTED = [
+    # A LEFT JOIN keeps the left rows that match nothing (a country with no movie).
+    "SELECT c.country, COUNT(m.movie_id) FROM circuits AS c LEFT JOIN countries AS co "
+    "ON c.country = co.name GROUP BY c.country",
+    "SELECT c.country FROM circuits AS c LEFT OUTER JOIN countries AS co ON c.country = co.name",
+    # Expression sides, each over one table.
+    "SELECT d.forename FROM drivers AS d JOIN people AS p ON (d.forename || ' ' || d.surname) = p.name",
+    "SELECT d.forename FROM drivers AS d JOIN people AS p ON CONCAT(d.forename, ' ', d.surname) = p.name",
+    "SELECT d.forename FROM drivers AS d JOIN people AS p "
+    "ON LOWER(CONCAT_WS(' ', d.forename, d.surname)) = LOWER(p.name)",
+    'SELECT c."country" FROM "circuits" AS c INNER JOIN "countries" AS co '
+    'ON CAST(c."country" AS TEXT) = CAST(co."name" AS TEXT)',
+    # A chain: the first join is an expression in a LEFT JOIN, the next ones are ids.
+    "SELECT c.country, COUNT(DISTINCT m.movie_id) FROM circuits AS c "
+    "LEFT JOIN countries AS co ON CAST(c.country AS TEXT) = CAST(co.name AS TEXT) "
+    "LEFT JOIN movie_countries AS mc ON co.country_id = mc.country_id "
+    "LEFT JOIN movies AS m ON mc.movie_id = m.movie_id GROUP BY c.country",
+]
+
+REFUSED = [
+    "SELECT * FROM circuits AS c RIGHT JOIN countries AS co ON c.country = co.name",
+    "SELECT * FROM circuits AS c FULL OUTER JOIN countries AS co ON c.country = co.name",
+    "SELECT * FROM circuits AS c JOIN countries AS co ON c.country = co.name OR c.name = co.name",
+    # Both sides of the equality mix the two tables: no side belongs to one table.
+    "SELECT * FROM circuits AS c JOIN countries AS co ON c.country || co.code = co.name || c.code",
+    # A LEFT JOIN with another ON condition: the rewrite cannot keep its meaning.
+    "SELECT * FROM circuits AS c LEFT JOIN countries AS co ON c.country = co.name AND co.code = 'GB'",
+]
+
+
+@pytest.mark.parametrize("sql", ACCEPTED)
+def test_the_query_writers_join_shapes_are_accepted(sql):
+    validate_semantic_query(sql)
+
+
+@pytest.mark.parametrize("sql", REFUSED)
+def test_joins_the_rewrite_cannot_keep_are_refused(sql):
+    with pytest.raises(ValueError):
+        validate_semantic_query(sql)
+
+
+@pytest.mark.parametrize("on", [
+    "c.country = co.name AND LOWER(c.code) = LOWER(co.code)",
+    "LOWER(c.code) = LOWER(co.code) AND c.country = co.name",
+])
+def test_a_plain_column_equality_is_still_the_one_matched(tmp_path, on):
+    """As before expression sides were accepted: the other equality stays an exact condition."""
+    _write(tmp_path / "circuits.csv", [{"circuits_rownum": "c1", "country": "UK", "code": "gb"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United Kingdom", "code": "GB"}])
+    model = lambda prompt: json.dumps({"decisions": [
+        {"left_ref": "l0", "right_ref": "r0", "reason": "same country", "decision": "match"}]})
+
+    prepared = prepare_semantic_joins(f"SELECT c.country FROM circuits AS c JOIN countries AS co ON {on}",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), model)
+
+    on_sql = sqlglot.parse_one(prepared["sql_query"]).args["joins"][1].args["on"].sql()
+    assert "LOWER(c.code) = LOWER(co.code)" in on_sql and "c.country" not in on_sql
+
+
+def test_an_expression_side_finds_its_relationship_description():
+    tree = sqlglot.parse_one("SELECT * FROM drivers AS d JOIN people AS p ON (d.forename || ' ' || d.surname) = p.name")
+    left, right = tree.args["from_"].this, tree.args["joins"][0].this
+    info = {"drivers": {"relationship_descriptions": {"forename || ' ' || surname": {
+        "target": "people.name", "kind": "identity", "description": "The same person."}}}}
+    definition = join_match_definition(left, right, tree.args["joins"][0].args["on"], info)
+    assert definition.startswith("Relationship type: identity.")
+    assert "The same person." in definition
+
+
+def _write(path, rows):
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _rows_of(prompt):
+    left = json.loads(prompt.split("LEFT ROWS\n", 1)[1].split("\n\nRIGHT ROWS\n", 1)[0])
+    right = json.loads(prompt.split("\n\nRIGHT ROWS\n", 1)[1])
+    return left, right
+
+
+def _fake_model(prompt):
+    """Matches a driver to the person whose name is the driver's full name."""
+    left, right = _rows_of(prompt)
+    decisions = []
+    for lref, row in left.items():
+        name = f"{row['forename']} {row['surname']}"
+        partner = next((rref for rref, r in right.items() if r["name"] == name), None)
+        decisions.append({"left_ref": lref, "right_ref": partner, "reason": "same name" if partner else "no one",
+                          "decision": "match" if partner else "unmatch"})
+    return json.dumps({"decisions": decisions})
+
+
+def test_a_left_join_on_an_expression_is_rewritten_through_the_mapping(tmp_path):
+    _write(tmp_path / "drivers.csv", [
+        {"drivers_rownum": "d1", "forename": "Lewis", "surname": "Hamilton"},
+        {"drivers_rownum": "d2", "forename": "Ben", "surname": "Pon"}])
+    _write(tmp_path / "people.csv", [
+        {"people_rownum": "p1", "name": "Lewis Hamilton"},
+        {"people_rownum": "p2", "name": "Mark Webber"}])
+    sql = ("SELECT d.forename, p.name FROM drivers AS d LEFT JOIN people AS p "
+           "ON (d.forename || ' ' || d.surname) = p.name")
+
+    prepared = prepare_semantic_joins(sql, ["drivers.csv", "people.csv"], str(tmp_path), _fake_model)
+
+    joins = sqlglot.parse_one(prepared["sql_query"]).args["joins"]
+    # Both joins stay LEFT: Ben Pon keeps his row, with no person.
+    assert [j.args.get("side") for j in joins] == ["LEFT", "LEFT"]
+    assert joins[0].this.name == "drivers_people"
+    assert joins[0].args["on"].sql().replace('"', "") == "d.drivers_rownum = drivers_people.idA"
+    assert joins[1].args["on"].sql().replace('"', "") == "p.people_rownum = drivers_people.idB"
+    with (tmp_path / "drivers_people.csv").open(encoding="utf-8") as f:
+        mapping = list(csv.DictReader(f))
+    assert [(r["idA"], r["idB"]) for r in mapping] == [("d1", "p1")]
