@@ -231,3 +231,34 @@ def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path, l
 
     assert ('"truncated"' in prompts[0]) is truncated
     assert prompts[0].count('"linked_from":') == MAX_EVIDENCE
+
+
+def _people_with_movies(tmp_path):
+    """Lewis is in the cast of a movie and directs none."""
+    _write(tmp_path / "drivers.csv", [{"drivers_rownum": "d1", "forename": "Lewis"}])
+    _write(tmp_path / "people.csv", [{"people_rownum": "p1", "name": "Lewis", "person_id": "P1"}])
+    _write(tmp_path / "movie_cast.csv", [{"movie_cast_rownum": "mc1", "person_id": "P1", "movie_id": "M1"}])
+    _write(tmp_path / "directors.csv", [{"directors_rownum": "md1", "person_id": "P2", "movie_id": "M2"}])
+
+
+@pytest.mark.parametrize("join, kept", [("LEFT JOIN", 1), ("JOIN", 0)])
+def test_only_an_inner_joined_table_cuts_the_candidates(tmp_path, join, kept):
+    """A person present in only one of two left-joined tables is still a candidate; with
+    inner joins they are not."""
+    _people_with_movies(tmp_path)
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    sql = ("SELECT d.forename FROM drivers AS d "
+           "JOIN people AS p ON d.forename = p.name "
+           f"{join} movie_cast AS c ON c.person_id = p.person_id "
+           f"{join} directors AS dr ON dr.person_id = p.person_id")
+    prepared = prepare_semantic_joins(
+        sql, ["drivers.csv", "people.csv", "movie_cast.csv", "directors.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"drivers", "people"},
+        source_backed_columns={"people": ["person_id"], "movie_cast": ["person_id"], "directors": ["person_id"]})
+
+    edge = prepared["trace"]["joins"][0]
+    assert edge["audit"]["candidate_restriction"]["right_after"] == kept
+    assert len(edge["mapping_rows"]) == kept
