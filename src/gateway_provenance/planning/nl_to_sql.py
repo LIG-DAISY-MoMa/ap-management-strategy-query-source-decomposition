@@ -73,6 +73,8 @@ def resolve_query(query: str, schema: dict[str, Any], generate: Callable[[str], 
         "Translate the user question into one read-only PostgreSQL SELECT query. "
         "Use only the tables and columns in the schema, preserving their exact names "
         "and quoting mixed-case identifiers. Use declared keys for joins. "
+        "Tables of different datasets share no keys: join them on columns holding the "
+        "same kind of value (a name, a country), comparing the values as text. "
         "The gateway supports a single flat SELECT with joins, filters, aggregates, "
         "GROUP BY, ORDER BY and LIMIT. Do not use CTEs, subqueries, set operations, "
         "self joins or SELECT INTO. "
