@@ -35,7 +35,7 @@ from gateway_provenance.llm.prompt import build_iterative_join_leaf_prompt, buil
 from gateway_provenance.llm.internal_knowledge import (
     confidence_prompt,
     confidence_retry_suffix,
-    extract_json_array_text,
+    extract_json_array_text as _extract_json_array_text,
     parse_confidence,
     parse_internal_rows,
 )
@@ -43,7 +43,6 @@ from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_prompt,
     build_internal_knowledge_question,
     internal_knowledge_output_columns,
-    normalize_internal_result_id,
     uses_plain_internal_results,
 )
 from gateway_provenance.datasets.tpch_schema_info import SCHEMA_INFO as TPCH_SCHEMA_INFO
@@ -1187,8 +1186,6 @@ def _is_valid_json_array(text: str) -> Tuple[bool, Optional[str]]:
         return False, "Root JSON is not an array"
     except Exception as e:
         return False, str(e)
-
-_extract_json_array_text = extract_json_array_text
 
 def _call_model_with_retry(
     ollama_model: str,

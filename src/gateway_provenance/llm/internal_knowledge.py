@@ -1,8 +1,8 @@
 """Rows from a model's internal knowledge, and the model's own rating of each row.
 
 The parsing and the rating prompt of the demo gateway's ``llm-internal`` pipeline
-(``api/app.py``), as functions over any ``model_call(prompt) -> text``, so that a service can
-fill a table no dataset has without the gateway. The ratings become row probabilities with
+(``api/app.py``), as functions over any ``model_call(prompt) -> text``, so that they can be
+used and tested without the gateway and its dependencies. The ratings become row probabilities with
 ``explanation.row_probability.resolve_row_probabilities``.
 """
 import json
@@ -12,10 +12,15 @@ from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_prompt,
     internal_knowledge_output_columns,
     normalize_internal_result_id,
+    uses_plain_internal_results,
 )
 from gateway_provenance.llm.templates import RETRY_SUFFIX
 
 LEVELS = ("low", "medium", "high")
+
+
+class _Unreadable(ValueError):
+    """Every answer of the model failed to parse."""
 
 
 def extract_json_array_text(text: str) -> Tuple[Optional[str], Optional[str]]:
@@ -168,12 +173,13 @@ def _ask(model_call: Callable[[str], str], prompt: str, parse: Callable[[str], A
     """`parse(model_call(prompt))`, asking again with `retry_suffix` after an unreadable answer."""
     error: Optional[Exception] = None
     for attempt in range(tries):
-        text = model_call(prompt if attempt == 0 else prompt + "\n" + retry_suffix)
+        text = model_call(prompt if attempt == 0 else
+                          f"{prompt}\n\nPrevious output failed validation: {error}\n{retry_suffix}")
         try:
             return parse(text)
         except ValueError as exc:
             error = exc
-    raise ValueError(f"Unreadable model answer after {tries} tries: {error}")
+    raise _Unreadable(f"Unreadable model answer after {tries} tries: {error}")
 
 
 def generate_internal_rows(question: str, domain: str, output_columns: Optional[List[str]],
@@ -182,12 +188,14 @@ def generate_internal_rows(question: str, domain: str, output_columns: Optional[
     """The rows the model knows for `question` (each with the `output_columns` and an `id`),
     and the prompt. An unreadable answer after `tries` gives no rows: internal knowledge
     prefers abstaining to inventing."""
+    if not uses_plain_internal_results(domain):
+        raise ValueError(f"{domain} answers with provenance, not plain rows: use the gateway")
     columns = internal_knowledge_output_columns(output_columns)
     prompt = build_internal_knowledge_prompt(domain, question, columns)
     try:
         rows = _ask(model_call, prompt, lambda text: parse_internal_rows(text, columns),
                     RETRY_SUFFIX, tries)
-    except ValueError:
+    except _Unreadable:
         rows = []
     return rows, prompt
 

@@ -20,18 +20,22 @@ from gateway_provenance.explanation.row_probability import PROBABILITY_COLUMN
 def _side_owner(side):
     """The one table alias every column of a join side is qualified with, or None.
 
-    A side may be an expression over one table: `d.forename || ' ' || d.surname`,
-    `CAST(c.country AS TEXT)`. The matcher compares rows, not the expression, so the
+    A side may be an expression over one table: `p.first_name || ' ' || p.last_name`,
+    `CAST(t.code AS TEXT)`. The matcher compares rows, not the expression, so the
     expression only has to belong to one table.
     """
     owners = {column.table for column in side.find_all(exp.Column)}
     return owners.pop() if len(owners) == 1 and "" not in owners else None
 
 
+def _side_owners(equality):
+    return (_side_owner(equality.this), _side_owner(equality.expression))
+
+
 def _side_name(side):
     """How a join side is named in schema metadata: a column's name, or an expression
-    without its table qualifiers (`forename || ' ' || surname`). Outer brackets and casts
-    are dropped: `CAST(c.country AS TEXT)` is `country`."""
+    without its table qualifiers (`first_name || ' ' || last_name`). Outer brackets and casts
+    are dropped: `CAST(t.code AS TEXT)` is `code`."""
     while isinstance(side, (exp.Paren, exp.Cast)):
         side = side.this
     if isinstance(side, exp.Column):
@@ -40,10 +44,6 @@ def _side_name(side):
     for column in side.find_all(exp.Column):
         column.set("table", None)
     return side.sql()
-
-
-def _side_owners(equality):
-    return (_side_owner(equality.this), _side_owner(equality.expression))
 
 
 def _prefer_columns(equalities):
@@ -59,7 +59,7 @@ def _is_left_join(join):
 
 def _supported_join(join):
     """INNER JOIN or LEFT [OUTER] JOIN ... ON. A LEFT JOIN keeps the left rows that match
-    nothing (a country with no movie), so its mapping join is a LEFT JOIN too."""
+    nothing, so its mapping join is a LEFT JOIN too."""
     shape = ((join.args.get("side") or "").upper(), (join.args.get("kind") or "").upper())
     return (shape in {("", ""), ("", "INNER"), ("LEFT", ""), ("LEFT", "OUTER")}
             and not join.args.get("method") and not join.args.get("using"))
@@ -96,6 +96,11 @@ def inspect_semantic_join(sql: str):
                                   and set(_side_owners(p)) == {left.alias_or_name, right.alias_or_name}])
     if len(candidates) != 1 or any(p is None or p.find(exp.Or) for p in predicates):
         raise ValueError("Semantic matching requires exactly one qualified cross-table equality; OR/composite joins are unsupported.")
+    # The rewrite moves the other ON conditions to the right table's join, after the
+    # mapping: in a LEFT JOIN, a left row with two matches of which one fails them would
+    # gain a row of NULLs.
+    if _is_left_join(join) and len(predicates) != 1:
+        raise ValueError("A semantic LEFT JOIN supports only the one equality in its ON condition.")
     return tree, left, right, join, candidates[0]
 
 
@@ -163,7 +168,9 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
             continue
         adjacency.setdefault(ta, []).append((a.name, tb, b.name))
         adjacency.setdefault(tb, []).append((b.name, ta, a.name))
-        if not _is_left_join(join):
+        # Only an inner join drops the rows without a partner. An outer join's edge gives
+        # evidence but must not cut the candidates.
+        if not join.args.get("side") and (join.args.get("kind") or "").upper() in ("", "INNER"):
             necessary.setdefault(ta, []).append((a.name, tb, b.name))
             necessary.setdefault(tb, []).append((b.name, ta, a.name))
         relationships.append(equality.sql())
@@ -193,7 +200,8 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
         if key in cache:
             return cache[key]
         pending, visited, evidence = [key], {key}, []
-        while pending and len(evidence) < MAX_EVIDENCE:
+        # One row more than shown tells whether the list is partial.
+        while pending and len(evidence) <= MAX_EVIDENCE:
             current, rid = pending.pop()
             row = load(current)[rid]
             for column, other, other_column in adjacency.get(current, []):
@@ -217,7 +225,7 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                     address = (other, other_id)
                     if address in visited:
                         continue
-                    if len(evidence) >= MAX_EVIDENCE:
+                    if len(evidence) > MAX_EVIDENCE:
                         break
                     visited.add(address)
                     other_row = load(other)[other_id]
@@ -228,10 +236,10 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                         field: other_row[field] for field in descriptive_fields(
                             list(other_row), (schema_info or {}).get(other))}})
                     pending.append(address)
-        if pending:
-            # A candidate linked to thousands of rows (a country and its movies) would
-            # exceed the prompt budget on its own; tell the model the list is partial.
-            evidence.append({"truncated": True, "shown": len(evidence)})
+        if len(evidence) > MAX_EVIDENCE:
+            # A candidate linked to thousands of rows would exceed the prompt budget on
+            # its own; tell the model the list is partial.
+            evidence = evidence[:MAX_EVIDENCE] + [{"truncated": True, "shown": MAX_EVIDENCE}]
         cache[key] = evidence
         return evidence
 
@@ -263,8 +271,6 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
     def filter_candidates(left_rows, right_rows):
         """Propagate necessary source equalities without constructing joined rows."""
         nonlocal context_allowed
-        # A LEFT JOIN preserves every row on its left side, so its edge must not
-        # be treated as a necessary restriction during candidate filtering.
         reachable, pending = set(), [target_left.name, target_right.name]
         while pending:
             table = pending.pop()
@@ -323,8 +329,8 @@ def _group_rows(path, key, by, fields, folder):
     """One row per distinct value of the join columns `by`, keyed by its first row's key.
 
     A field keeps its value when every row of the group has the same one and is blank
-    (unknown) otherwise: a value that occurs once keeps its whole row (a driver's birth
-    date), "USA" shared by several circuits keeps only what they have in common.
+    (unknown) otherwise: a value that occurs once keeps its whole row (a person's birth
+    date), a value shared by several rows keeps only what they have in common.
     Returns the new file and the row keys of each group.
     """
     with path.open(newline="", encoding="utf-8-sig") as handle:
@@ -351,9 +357,8 @@ def _group_rows(path, key, by, fields, folder):
 
 
 # The question of an identity join found from semantic types (see join_match_definition).
-# Measured 2026-12-17 against wordings without the rejection rule: a value whose name is also
-# the name of something broader or former ("China", a cultural region, against the People's
-# Republic of China) was matched to it or to both.
+# Without the rejection rule, a value that is also the name of something broader or former
+# (a name that is also a broader region or a former state) was matched to it, or to both.
 IDENTITY_QUESTION = (
     "Determine which {right} record names the same {kind} as each {left} record: {left_side} "
     "against {right_side}. A candidate whose own description presents it as something other "
@@ -383,7 +388,7 @@ def join_match_definition(left, right, equality, schema_info=None):
     """Describe edge meaning from schema metadata, never from stored source rows.
 
     Without a relationship description, two sides of one semantic type (`semantic_types`
-    in schema_info: "country name" with "country name") are an identity.
+    in schema_info: "person name" with "person name") are an identity.
     """
     aliases = {table.alias_or_name: table.name for table in (left, right)}
     columns = (equality.this, equality.expression)
@@ -445,7 +450,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
 
     group_by_join_value: the left rows sharing a join value are assessed once (see
     `_group_rows`) and the match is given to each of them. Cheaper when a value repeats
-    (driver nationalities), but two different things with one value get the same match.
+    (a category shared by many rows), but two different things with one value get the same match.
     shortcut: with query context, a group's evidence is its first row's.
     """
     tree, left, right, join, replaced = inspect_semantic_join(sql_query)
@@ -563,21 +568,27 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
             trace["left_groups"] = len(groups)
         definition = join_match_definition(left, right, replaced, schema_info)
         matcher = build_contextual_mapping if matching_context is not None else build_mapping
-        options = {}
+        context = {}
+        if matching_context is not None:
+            context = {"matching_context": matching_context, "candidate_filter": matching_context.filter_candidates}
+            if groups:
+                def keep_groups(a, b, keep=matching_context.filter_candidates):
+                    # A group stays when any of its rows passes the query's other joins.
+                    rows, b, restriction = keep([{"id": m} for row in a for m in groups[row["id"]]], b)
+                    kept = {row["id"] for row in rows}
+                    return [row for row in a if kept.intersection(groups[row["id"]])], b, restriction
+                context["candidate_filter"] = keep_groups
         if tie_break:
-            options["tie_break"] = True
+            context["tie_break"] = True
         if candidates is not None:
             # Candidate blocks exist in the sparse matcher only.
             matcher = build_sparse_block_mapping
-            options["candidates"] = lambda a, b: candidates(left.name, right.name, a, b)
+            context["candidates"] = lambda a, b: candidates(left.name, right.name, a, b)
         audit = matcher(*inputs, left.name + "_rownum", right.name + "_rownum",
                               trace["left_fields"], trace["right_fields"], definition, run, call,
                               cardinality=cardinality, unassessed=unassessed, progress=report_progress,
                               max_output_tokens=max_output_tokens, context_tokens=context_tokens,
-                              request_started=request_started,
-                              **({"matching_context": matching_context,
-                                  "candidate_filter": matching_context.filter_candidates}
-                                 if matching_context is not None else {}), **options)
+                              request_started=request_started, **context)
         target = Path(publication_dir or bucket) / trace["mapping_file"]
         with (run / "matches.csv").open(newline="", encoding="utf-8") as src, target.open("w", newline="", encoding="utf-8") as dst:
             matches = list(csv.DictReader(src))
@@ -643,8 +654,8 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     evidence to the matched ones. None matches every join, as before.
     group_by_join_value: assess the left rows sharing a join value once (off: one
     assessment per row, as before).
-    cardinality ("many_to_many", "many_to_one", "one_to_one") and unassessed ("fail",
-    "unresolved"): see `build_mapping`.
+    cardinality ("many_to_many", the default, "many_to_one", "one_to_one") and unassessed
+    ("fail", the default, or "unresolved"): see `build_mapping`.
     candidates(left_table, right_table, left_rows, right_rows): the right rows each left row
     is compared with (see `build_sparse_block_mapping`); None compares all pairs, as before.
     tie_break: when the model matches a left row with several right rows and the cardinality
@@ -684,7 +695,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             max_output_tokens=max_output_tokens, source_context=source_context,
             context_tokens=context_tokens, schema_info=schema_info,
             group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-                    candidates=candidates, tie_break=tie_break)
+            candidates=candidates, tie_break=tie_break)
     if any(not c.table and c.name.lower() in {"ida", "idb"} for c in tree.find_all(exp.Column)):
         raise ValueError("Qualify idA/idB columns before semantic rewriting.")
     aliases = {tables[0].alias_or_name: tables[0]}
@@ -692,27 +703,24 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     # Validate every edge before making model requests or publishing mappings.
     for join in joins:
         right = join.this
-        equalities = _prefer_columns([node for node in (join.args.get("on") or exp.Null()).find_all(exp.EQ)
+        on = join.args.get("on") or exp.Null()
+        equalities = _prefer_columns([node for node in on.find_all(exp.EQ)
                                       if right.alias_or_name in _side_owners(node)
                                       and any(alias in aliases for alias in _side_owners(node))])
         if len(equalities) == 1:
-            left_alias = next(alias for alias in _side_owners(equalities[0]) if alias in aliases)
-            left = aliases[left_alias]
+            left = aliases[next(alias for alias in _side_owners(equalities[0]) if alias in aliases)]
             is_wanted = wanted(left.name, right.name)
         else:
-            on_tables = {column.table for column in (join.args.get("on") or exp.Null()).find_all(exp.Column)
-                         if column.table}
-            earlier_tables = on_tables - {right.alias_or_name}
-            is_wanted = any(wanted(aliases[alias].name, right.name) for alias in earlier_tables if alias in aliases)
+            # No single equality: wanted if wanted with any earlier table its ON reads.
+            is_wanted = any(wanted(aliases[column.table].name, right.name)
+                            for column in on.find_all(exp.Column) if column.table in aliases)
         if not is_wanted:
+            # Kept as written (an OR, no ON at all); it only has to read tables already joined.
             if any(column.table and column.table not in {*aliases, right.alias_or_name}
-                   for column in (join.args.get("on") or exp.Null()).find_all(exp.Column)):
+                   for column in on.find_all(exp.Column)):
                 raise ValueError("A join predicate references a table that is not yet available.")
             if len(equalities) == 1:
-                equality = equalities[0]
-                left_alias = next(alias for alias in _side_owners(equality) if alias in aliases)
-                left = aliases[left_alias]
-                edges.append((join, equality, left, right, None))
+                edges.append((join, equalities[0], left, right, None))  # evidence only
             aliases[right.alias_or_name] = right
             continue
         if len(equalities) != 1:

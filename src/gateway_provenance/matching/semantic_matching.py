@@ -217,7 +217,7 @@ CARDINALITIES = ("one_to_one", "many_to_one", "many_to_many")
 def cardinality_conflict(cardinality, left_count, right_count):
     """A match refused by the cardinality. one_to_one: a row of either side with several
     matches. many_to_one: a left row with several matches, while several left rows may
-    share one right row ("USA" and "United States" naming one country)."""
+    share one right row (two spellings of one entity)."""
     return ((cardinality != "many_to_many" and left_count > 1)
             or (cardinality == "one_to_one" and right_count > 1))
 
@@ -266,7 +266,7 @@ def break_ties(matches, left_of, right_of, definition, model_call, cardinality, 
         except Exception as exc:  # an unreadable tie-break keeps the old outcome
             entry["error"] = str(exc)
             continue
-        if choice in refs:
+        if isinstance(choice, str) and choice in refs:
             entry.update(choice=choice, reason=answer.get("reason"))
             dropped |= {d["pair_id"] for ref, d in refs.items() if ref != choice}
     return dropped
@@ -408,6 +408,8 @@ def build_mapping(
     None model_call writes prompts only, for dry runs.
     unassessed="unresolved": rows an answer still skips after the retry are recorded as
     unresolved instead of failing the run ("fail", the default).
+    tie_break=True: a left row matched to several right rows, which the cardinality refuses,
+    gets one more call choosing the one it names (see `break_ties`).
 
     A fresh run directory holds prompts, responses, audit, and matches.csv.
     On failure, retain diagnostics but never publish a partial mapping.

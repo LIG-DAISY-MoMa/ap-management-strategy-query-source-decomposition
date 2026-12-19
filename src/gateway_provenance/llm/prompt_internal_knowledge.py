@@ -147,23 +147,26 @@ def normalize_internal_result_id(row: dict, index: int) -> dict:
     return row
 
 
+_TPCH_DOMAINS = {"tpch", "tpc-h"}
+
+
 def uses_plain_internal_results(domain: str) -> bool:
-    """Plain rows (one object per entity) for every domain but TPC-H, whose prompt asks for
-    results with their provenance."""
-    return domain.strip().lower() not in {"tpch", "tpc-h"}
+    """Plain rows (one object per entity) for every domain but the TPC-H benchmark, whose
+    prompt asks for results with their provenance."""
+    return domain.strip().lower() not in _TPCH_DOMAINS
 
 
 def get_internal_knowledge_prompt_template(domain: str) -> str:
     normalized = domain.strip().lower()
     if normalized in {"relf", "relf1", "rel-f1", "f1", "formula1", "formula-1"}:
         return PROMPT_RELF_INTERNAL_KNOWLEDGE_TEMPLATE
-    if normalized in {"tpch", "tpc-h"}:
+    if normalized in _TPCH_DOMAINS:
         return PROMPT_TPCH_INTERNAL_KNOWLEDGE_TEMPLATE
     if normalized in {"rel_arxiv", "rel-arxiv", "relarxiv"}:
         return PROMPT_RELARXIV_INTERNAL_KNOWLEDGE_TEMPLATE
     if not domain.strip():
         raise ValueError("An internal-knowledge prompt needs a knowledge domain")
-    # Any other domain is described by the caller ("Formula 1 circuits", "movies").
+    # Any other domain is described in words by the caller (what the table's rows are).
     # Braces doubled: the template is formatted with the question afterwards.
     described = " ".join(domain.split()).replace("{", "{{").replace("}", "}}")
     return _PLAIN_INTERNAL_KNOWLEDGE_TEMPLATE.replace("{knowledge_domain}", described)

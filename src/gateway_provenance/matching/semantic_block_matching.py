@@ -64,8 +64,8 @@ def build_sparse_block_mapping(
 
     candidates(left_rows, right_rows) -> {left id: [right ids]}, when given, replaces the
     all-pairs blocks: each block holds up to block_rows left rows with the union of their
-    candidates (a large side: each value's closest names; a small one: every row). A left
-    row without candidates is not assessed and is listed in the audit's `no_candidate`.
+    candidates. A left row without candidates is not assessed and is listed in the audit's
+    `no_candidate`.
     """
     limits = resolve_matching_limits(context_tokens, max_output_tokens)
     context_tokens, max_output_tokens = limits["context_tokens"], limits["max_output_tokens"]
