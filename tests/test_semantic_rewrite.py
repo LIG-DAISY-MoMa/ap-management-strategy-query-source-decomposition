@@ -408,6 +408,57 @@ def test_a_value_matched_to_several_rows_is_settled_by_one_more_question(tmp_pat
     assert len(prepared["trace"]["audit"].get("tie_breaks", [])) == (1 if tie_break else 0)
 
 
+
+# L14: a join the caller does not want matched (an exact one) is not validated as a semantic edge.
+
+def test_a_non_semantic_join_with_an_or_is_kept_verbatim(tmp_path):
+    """Only edges the caller wants are rewritten; an exact join with an OR stays as written."""
+    _write(tmp_path / "ds1__drivers.csv", [{"ds1__drivers_rownum": "d1", "forename": "Lewis"}])
+    _write(tmp_path / "ds2__people.csv", [{"ds2__people_rownum": "p1", "name": "Lewis", "person_id": "P1"}])
+    _write(tmp_path / "ds2__movie_cast.csv", [{"ds2__movie_cast_rownum": "mc1", "person_id": "P1", "movie_id": "M1"}])
+    _write(tmp_path / "ds2__directors.csv", [{"ds2__directors_rownum": "md1", "person_id": "P1", "movie_id": "M1"}])
+    _write(tmp_path / "ds2__movies.csv", [{"ds2__movies_rownum": "m1", "movie_id": "M1", "title": "Rush"}])
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    sql = ("SELECT d.forename FROM ds1__drivers AS d "
+           "JOIN ds2__people AS p ON d.forename = p.name "
+           "JOIN ds2__movie_cast AS mc ON mc.person_id = p.person_id "
+           "JOIN ds2__directors AS md ON md.person_id = p.person_id "
+           "JOIN ds2__movies AS m ON m.movie_id = mc.movie_id OR m.movie_id = md.movie_id")
+    prepared = prepare_semantic_joins(
+        sql,
+        ["ds1__drivers.csv", "ds2__people.csv", "ds2__movie_cast.csv", "ds2__directors.csv", "ds2__movies.csv"],
+        str(tmp_path), model, match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0])
+
+    joins = sqlglot.parse_one(prepared["sql_query"]).args["joins"]
+    assert any(j.this.name == "ds1__drivers_ds2__people" for j in joins)
+    or_join = next(j for j in joins if j.this.alias_or_name == "m")
+    assert "OR" in or_join.args["on"].sql()
+
+
+def test_a_wanted_join_with_an_or_is_still_refused():
+    """A semantic edge must have exactly one equality; an OR on a wanted edge is still refused."""
+    with pytest.raises(ValueError, match="Each semantic join requires one qualified equality to an earlier table."):
+        prepare_semantic_joins(
+            "SELECT d.forename FROM ds1__drivers AS d "
+            "JOIN ds2__people AS p ON d.forename = p.name OR d.surname = p.name "
+            "JOIN ds2__movies AS m ON m.director_id = p.person_id",
+            [], "", None, validate_only=True,
+            match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0])
+
+
+
+def test_a_non_semantic_join_without_on_is_kept_and_not_a_crash():
+    """An exact join with no ON (CROSS JOIN) is not a semantic edge: kept, no AttributeError."""
+    assert prepare_semantic_joins(
+        "SELECT d.forename FROM ds1__drivers AS d "
+        "JOIN ds2__people AS p ON d.forename = p.name "
+        "CROSS JOIN ds2__genres AS g",
+        [], "", None, validate_only=True,
+        match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0]) == {"validated": True}
+
 # L11, L12: rows from model memory for any domain, without the demo gateway.
 
 from gateway_provenance.explanation.row_probability import resolve_row_probabilities
