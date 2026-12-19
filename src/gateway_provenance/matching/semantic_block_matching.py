@@ -7,7 +7,8 @@ from collections import Counter
 from gateway_provenance.matching.semantic_matching import (build_mapping, read_source, MATCH_PROBABILITIES, resolve_matching_limits, normalize_decision,
                                validate_block_coverage, block_assessment_summary, aggregate_assessment_summary,
                                MissingBlockAssessment, BLOCK_RETRY_RESERVE_TOKENS, block_retry_prompt,
-                               is_block_row_assessment, CARDINALITIES, cardinality_conflict)
+                               is_block_row_assessment, CARDINALITIES, cardinality_conflict,
+                               unresolved_coverage)
 from gateway_provenance.matching.semantic_match_prompt import (build_block_match_prompt, with_matching_context,
                                    DEFAULT_MATCH_DEFINITION, CONTEXT_BLOCK_PROMPT_VERSION)
 from gateway_provenance.explanation.row_probability import PROBABILITY_COLUMN
@@ -52,7 +53,7 @@ def build_sparse_block_mapping(
     output, model_call, *, batch_size=None, max_pairs=10000, context_tokens=None,
     max_output_tokens=None, cardinality="one_to_one", matching_mode=None,
     block_rows=None, model_info=None, progress=None, request_started=None,
-    matching_context=None, candidate_filter=None,
+    matching_context=None, candidate_filter=None, unassessed="fail",
 ):
     """Audit returned row-block decisions; publish only explicit matches.
 
@@ -66,8 +67,8 @@ def build_sparse_block_mapping(
     if (min(context_tokens, max_output_tokens, block_rows, max_pairs) < 1
             or (batch_size is not None and batch_size < 1)):
         raise ValueError("Positive limits are required")
-    if cardinality not in CARDINALITIES:
-        raise ValueError("Unsupported cardinality")
+    if cardinality not in CARDINALITIES or unassessed not in ("fail", "unresolved"):
+        raise ValueError("Unsupported cardinality or unassessed policy")
     token_budget = limits["usable_tokens"]
     a, ah = read_source(left, left_key, left_fields, allow_empty_fields=matching_context is not None)
     b, bh = read_source(right, right_key, right_fields, allow_empty_fields=matching_context is not None)
@@ -171,15 +172,17 @@ def build_sparse_block_mapping(
             except ValueError as exc:
                 incomplete = isinstance(exc, MissingBlockAssessment)
                 metadata.update(status="incomplete_assessment" if incomplete else "invalid_response", error=str(exc))
-                if id(block) in coverage_retries:
+                if id(block) not in coverage_retries:
+                    coverage_retries[id(block)] = str(exc)
+                    retry_blocks.add(id(block))
+                    blocks.insert(index + 1, block)
+                    audit.setdefault("retries", []).append({"batch_index": index, "reason": "missing_assessments" if incomplete else "invalid_response"})
+                    completed += 1
+                    report()
+                    continue
+                if not (incomplete and unassessed == "unresolved"):
                     raise ValueError(f"Block assessment failed after one retry: {exc}") from exc
-                coverage_retries[id(block)] = str(exc)
-                retry_blocks.add(id(block))
-                blocks.insert(index + 1, block)
-                audit.setdefault("retries", []).append({"batch_index": index, "reason": "missing_assessments" if incomplete else "invalid_response"})
-                completed += 1
-                report()
-                continue
+                coverage = unresolved_coverage(exc)
             metadata.update(assessments=coverage,
                 assessment_summary=block_assessment_summary(lrows, rrows, selected, coverage))
             audit["decisions"].extend(selected)

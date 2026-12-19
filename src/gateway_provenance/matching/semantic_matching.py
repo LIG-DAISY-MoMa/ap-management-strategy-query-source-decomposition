@@ -206,6 +206,10 @@ def block_retry_prompt(prompt, error):
 class MissingBlockAssessment(ValueError):
     """A syntactically valid response did not account for all left rows."""
 
+    def __init__(self, message, missing=(), coverage=()):
+        super().__init__(message)
+        self.missing, self.coverage = list(missing), list(coverage)
+
 
 CARDINALITIES = ("one_to_one", "many_to_one", "many_to_many")
 
@@ -216,6 +220,13 @@ def cardinality_conflict(cardinality, left_count, right_count):
     share one right row (two spellings of one entity)."""
     return ((cardinality != "many_to_many" and left_count > 1)
             or (cardinality == "one_to_one" and right_count > 1))
+
+
+def unresolved_coverage(exc):
+    """After the retry, the rows the answer still skipped are unresolved; its other
+    decisions and assessments stand."""
+    return exc.coverage + [{"left_ref": ref, "status": "unresolved", "basis": "retry_exhausted",
+                            "reason": "not assessed after one retry"} for ref in exc.missing]
 
 
 def validate_block_coverage(response, left, right, decisions):
@@ -264,7 +275,7 @@ def validate_block_coverage(response, left, right, decisions):
         else:
             missing.append(ref)
     if missing:
-        raise MissingBlockAssessment("Missing left-row assessments: " + ", ".join(missing))
+        raise MissingBlockAssessment("Missing left-row assessments: " + ", ".join(missing), missing, coverage)
     return coverage
 
 
@@ -335,6 +346,7 @@ def build_mapping(
     context_tokens: int | None = None, max_output_tokens: int | None = None,
     cardinality: str = "one_to_one",
     matching_mode: str | None = None, block_rows: int | None = None,
+    unassessed: str = "fail",
     model_info: dict | None = None, progress: Callable[[dict], None] | None = None,
     request_started: Callable[[dict], None] | None = None,
     matching_context: Callable[[list[dict]], dict] | None = None,
@@ -343,6 +355,8 @@ def build_mapping(
     """Compare all pairs using row blocks by default; retain legacy pair batching.
 
     None model_call writes prompts only, for dry runs.
+    unassessed="unresolved": rows an answer still skips after the retry are recorded as
+    unresolved instead of failing the run ("fail", the default).
 
     A fresh run directory holds prompts, responses, audit, and matches.csv.
     On failure, retain diagnostics but never publish a partial mapping.
@@ -367,8 +381,8 @@ def build_mapping(
             prompt = with_matching_context(prompt, context)
         return prompt
     match_definition = (match_definition or "").strip() or DEFAULT_MATCH_DEFINITION
-    if cardinality not in CARDINALITIES:
-        raise ValueError("Unsupported cardinality")
+    if cardinality not in CARDINALITIES or unassessed not in ("fail", "unresolved"):
+        raise ValueError("Unsupported cardinality or unassessed policy")
     a, a_hash = read_source(left, left_key, left_fields, allow_empty_fields=matching_context is not None)
     b, b_hash = read_source(right, right_key, right_fields, allow_empty_fields=matching_context is not None)
     restriction = None
@@ -532,15 +546,17 @@ def build_mapping(
                 except ValueError as exc:
                     incomplete = isinstance(exc, MissingBlockAssessment)
                     audit["requests"][-1].update(status="incomplete_assessment" if incomplete else "invalid_response", error=str(exc))
-                    if id(batch) in coverage_retries:
+                    if id(batch) not in coverage_retries:
+                        coverage_retries[id(batch)] = str(exc)
+                        batches.insert(index + 1, batch)
+                        audit.setdefault("retries", []).append({"batch_index": index, "reason": "missing_assessments" if incomplete else "invalid_response"})
+                        total_requests += 1
+                        completed_requests += 1
+                        report_progress()
+                        continue
+                    if not (incomplete and unassessed == "unresolved"):
                         raise ValueError(f"Block assessment failed after one retry: {exc}") from exc
-                    coverage_retries[id(batch)] = str(exc)
-                    batches.insert(index + 1, batch)
-                    audit.setdefault("retries", []).append({"batch_index": index, "reason": "missing_assessments" if incomplete else "invalid_response"})
-                    total_requests += 1
-                    completed_requests += 1
-                    report_progress()
-                    continue
+                    coverage = unresolved_coverage(exc)
                 audit["requests"][-1].update(assessments=coverage,
                     assessment_summary=block_assessment_summary(lrows, rrows, decisions, coverage))
                 audit["decisions"].extend(decisions)
