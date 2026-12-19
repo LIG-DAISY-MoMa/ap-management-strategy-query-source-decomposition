@@ -262,3 +262,71 @@ def test_only_an_inner_joined_table_cuts_the_candidates(tmp_path, join, kept):
     edge = prepared["trace"]["joins"][0]
     assert edge["audit"]["candidate_restriction"]["right_after"] == kept
     assert len(edge["mapping_rows"]) == kept
+
+
+def test_a_join_not_to_be_matched_with_an_or_is_kept_as_written(tmp_path):
+    """Only the joins the caller wants are validated and rewritten; an exact join with an
+    OR stays as written."""
+    _people_with_movies(tmp_path)
+    _write(tmp_path / "movies.csv", [{"movies_rownum": "m1", "movie_id": "M1", "title": "Rush"}])
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    sql = ("SELECT d.forename FROM drivers AS d "
+           "JOIN people AS p ON d.forename = p.name "
+           "JOIN movie_cast AS mc ON mc.person_id = p.person_id "
+           "JOIN directors AS md ON md.person_id = p.person_id "
+           "JOIN movies AS m ON m.movie_id = mc.movie_id OR m.movie_id = md.movie_id")
+    prepared = prepare_semantic_joins(
+        sql, ["drivers.csv", "people.csv", "movie_cast.csv", "directors.csv", "movies.csv"],
+        str(tmp_path), model, match_edge=lambda a, b: {a, b} == {"drivers", "people"})
+
+    joins = sqlglot.parse_one(prepared["sql_query"]).args["joins"]
+    assert [j.this.name for j in joins] == ["drivers_people", "people", "movie_cast", "directors", "movies"]
+    assert "OR" in joins[-1].args["on"].sql()
+
+
+def test_a_join_to_be_matched_with_an_or_is_still_refused():
+    with pytest.raises(ValueError, match="Each semantic join requires one qualified equality to an earlier table."):
+        prepare_semantic_joins(
+            "SELECT d.forename FROM drivers AS d "
+            "JOIN people AS p ON d.forename = p.name OR d.surname = p.name "
+            "JOIN movies AS m ON m.director_id = p.person_id",
+            [], "", None, validate_only=True, match_edge=lambda a, b: {a, b} == {"drivers", "people"})
+
+
+def test_a_join_not_to_be_matched_without_on_is_kept():
+    assert prepare_semantic_joins(
+        "SELECT d.forename FROM drivers AS d "
+        "JOIN people AS p ON d.forename = p.name "
+        "CROSS JOIN genres AS g",
+        [], "", None, validate_only=True,
+        match_edge=lambda a, b: {a, b} == {"drivers", "people"}) == {"validated": True}
+
+
+def test_a_join_not_to_be_matched_must_read_tables_already_joined():
+    with pytest.raises(ValueError, match="not yet available"):
+        prepare_semantic_joins(
+            "SELECT d.forename FROM drivers AS d "
+            "JOIN people AS p ON d.forename = p.name "
+            "JOIN movie_cast AS mc ON mc.person_id = p.person_id OR mc.movie_id = m.movie_id "
+            "JOIN movies AS m ON m.movie_id = mc.movie_id",
+            [], "", None, validate_only=True, match_edge=lambda a, b: {a, b} == {"drivers", "people"})
+
+
+def test_a_full_join_not_to_be_matched_is_kept_and_does_not_cut_candidates(tmp_path):
+    """Lewis directs nothing; a FULL JOIN to the directors keeps him."""
+    _people_with_movies(tmp_path)
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT d.forename FROM drivers AS d JOIN people AS p ON d.forename = p.name "
+        "FULL JOIN directors AS dr ON dr.person_id = p.person_id",
+        ["drivers.csv", "people.csv", "directors.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"drivers", "people"},
+        source_backed_columns={"people": ["person_id"], "directors": ["person_id"]})
+
+    assert [(r["idA"], r["idB"]) for r in prepared["trace"]["joins"][0]["mapping_rows"]] == [("d1", "p1")]

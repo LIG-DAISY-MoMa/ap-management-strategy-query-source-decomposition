@@ -630,9 +630,26 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     # Validate every edge before making model requests or publishing mappings.
     for join in joins:
         right = join.this
-        equalities = _prefer_columns([node for node in (join.args.get("on") or exp.Null()).find_all(exp.EQ)
+        on = join.args.get("on") or exp.Null()
+        equalities = _prefer_columns([node for node in on.find_all(exp.EQ)
                                       if right.alias_or_name in _side_owners(node)
                                       and any(alias in aliases for alias in _side_owners(node))])
+        if len(equalities) == 1:
+            left = aliases[next(alias for alias in _side_owners(equalities[0]) if alias in aliases)]
+            is_wanted = wanted(left.name, right.name)
+        else:
+            # No single equality: wanted if wanted with any earlier table its ON reads.
+            is_wanted = any(wanted(aliases[column.table].name, right.name)
+                            for column in on.find_all(exp.Column) if column.table in aliases)
+        if not is_wanted:
+            # Kept as written (an OR, no ON at all); it only has to read tables already joined.
+            if any(column.table and column.table not in {*aliases, right.alias_or_name}
+                   for column in on.find_all(exp.Column)):
+                raise ValueError("A join predicate references a table that is not yet available.")
+            if len(equalities) == 1:
+                edges.append((join, equalities[0], left, right, None))  # evidence only
+            aliases[right.alias_or_name] = right
+            continue
         if len(equalities) != 1:
             raise ValueError("Each semantic join requires one qualified equality to an earlier table.")
         equality = equalities[0]
@@ -698,7 +715,12 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                 for join, _, left, right, _ in edges} if len(joins) >= 2 else {}
     with tempfile.TemporaryDirectory(prefix="semantic_staging_", dir=bucket_dir) as staging:
         try:
-            for join, equality, left, right, pair in edges:
+            edge_map = {id(join): (equality, left, right, pair) for join, equality, left, right, pair in edges}
+            for join in joins:
+                if id(join) not in edge_map:
+                    rewritten_joins.append(join)
+                    continue
+                equality, left, right, pair = edge_map[id(join)]
                 if not wanted(left.name, right.name):
                     rewritten_joins.append(join)
                     continue
