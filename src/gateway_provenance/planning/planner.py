@@ -140,7 +140,6 @@ def _flatten_and_conditions(node: Optional[exp.Expression]) -> List[exp.Expressi
     if node is None:
         return []
     if isinstance(node, exp.And):
-        print(f"Flattening AND condition: {node.sql()}")
         return _flatten_and_conditions(node.left) + _flatten_and_conditions(node.right)
     return [node]
 
@@ -186,7 +185,6 @@ def _build_alias_map(tree: exp.Select) -> Dict[str, str]:
             alias_map[name] = name
             if alias:
                 alias_map[alias] = name
-    print(f"Alias map: {alias_map}")
     return alias_map
 
 '''
@@ -282,8 +280,6 @@ def _extract_joins(tree: exp.Select, alias_map: Dict[str, str]) -> List[JoinSpec
 
         on_expr = join.args.get("on")
         on_conditions = _flatten_and_conditions(on_expr)
-        print(f"Extracting JOIN: {join.sql()}")
-        print(f"ON conditions: {[c.sql() for c in on_conditions]}")
         on_columns = [
             _normalize_column(col, alias_map)
             for condition in on_conditions
