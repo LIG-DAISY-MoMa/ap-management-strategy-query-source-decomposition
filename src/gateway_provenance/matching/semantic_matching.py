@@ -207,6 +207,17 @@ class MissingBlockAssessment(ValueError):
     """A syntactically valid response did not account for all left rows."""
 
 
+CARDINALITIES = ("one_to_one", "many_to_one", "many_to_many")
+
+
+def cardinality_conflict(cardinality, left_count, right_count):
+    """A match refused by the cardinality. one_to_one: a row of either side with several
+    matches. many_to_one: a left row with several matches, while several left rows may
+    share one right row (two spellings of one entity)."""
+    return ((cardinality != "many_to_many" and left_count > 1)
+            or (cardinality == "one_to_one" and right_count > 1))
+
+
 def validate_block_coverage(response, left, right, decisions):
     """Require row assessments without materializing omitted Cartesian pairs."""
     data = json.loads(response)
@@ -356,7 +367,7 @@ def build_mapping(
             prompt = with_matching_context(prompt, context)
         return prompt
     match_definition = (match_definition or "").strip() or DEFAULT_MATCH_DEFINITION
-    if cardinality not in ("one_to_one", "many_to_many"):
+    if cardinality not in CARDINALITIES:
         raise ValueError("Unsupported cardinality")
     a, a_hash = read_source(left, left_key, left_fields, allow_empty_fields=matching_context is not None)
     b, b_hash = read_source(right, right_key, right_fields, allow_empty_fields=matching_context is not None)
@@ -576,8 +587,8 @@ def build_mapping(
             pairs_by_id = {pair["pair_id"]: pair for pair in pairs}
             for decision in audit["decisions"]:
                 ids = identities[decision["pair_id"]]
-                conflict = (cardinality == "one_to_one" and decision["decision"] == "match"
-                            and (left_counts[ids["idA"]] > 1 or right_counts[ids["idB"]] > 1))
+                conflict = (decision["decision"] == "match" and cardinality_conflict(
+                    cardinality, left_counts[ids["idA"]], right_counts[ids["idB"]]))
                 decision["disposition"] = "cardinality_conflict" if conflict else decision["decision"]
                 if decision["decision"] in MATCH_PROBABILITIES and not conflict:
                     probability = MATCH_PROBABILITIES[decision["decision"]]

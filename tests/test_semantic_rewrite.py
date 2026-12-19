@@ -382,3 +382,45 @@ def test_a_group_is_kept_when_any_of_its_rows_passes_the_other_joins(tmp_path):
 
     edge = prepared["trace"]["joins"][-1]
     assert sorted((r["idA"], r["idB"]) for r in edge["mapping_rows"]) == [("c1", "k1"), ("c2", "k1")]
+
+
+def _places(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "USA"},
+        {"circuits_rownum": "c2", "country": "US"},
+        {"circuits_rownum": "c3", "country": "Georgia"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "United States"},
+        {"countries_rownum": "k2", "name": "Georgia (country)"},
+        {"countries_rownum": "k3", "name": "Georgia (US state)"}])
+
+
+def _matches_every_partner(prompt):
+    partners = {"USA": ["United States"], "US": ["United States"], "Georgia": ["Georgia (country)", "Georgia (US state)"]}
+    left, right = _rows_of(prompt)
+    return json.dumps({"decisions": [
+        {"left_ref": lref, "right_ref": rref, "reason": "same place", "decision": "match"}
+        for lref, l in left.items() for rref, r in right.items() if r["name"] in partners[l["country"]]]})
+
+
+@pytest.mark.parametrize("matcher", ["block", "sparse"])
+def test_many_to_one_refuses_a_value_naming_several_rows_but_lets_values_share_a_row(tmp_path, matcher):
+    _places(tmp_path)
+    if matcher == "block":
+        prepared = prepare_semantic_joins(
+            "SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+            ["circuits.csv", "countries.csv"], str(tmp_path), _matches_every_partner, cardinality="many_to_one")
+        trace = prepared["trace"]
+    else:
+        # Three tables: the matched join goes through the sparse block matcher.
+        _write(tmp_path / "movie_countries.csv", [{"movie_countries_rownum": "m1", "movie_id": "Q1", "name": "United States"}])
+        prepared = prepare_semantic_joins(
+            "SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name "
+            "LEFT JOIN movie_countries AS mc ON mc.name = co.name",
+            ["circuits.csv", "countries.csv", "movie_countries.csv"], str(tmp_path), _matches_every_partner,
+            match_edge=lambda a, b: {a, b} == {"circuits", "countries"}, cardinality="many_to_one")
+        trace = prepared["trace"]["joins"][0]
+
+    assert sorted((r["idA"], r["idB"]) for r in trace["mapping_rows"]) == [("c1", "k1"), ("c2", "k1")]
+    refused = [d for d in trace["audit"]["decisions"] if d["disposition"] == "cardinality_conflict"]
+    assert len(refused) == 2

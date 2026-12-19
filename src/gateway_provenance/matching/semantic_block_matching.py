@@ -7,7 +7,7 @@ from collections import Counter
 from gateway_provenance.matching.semantic_matching import (build_mapping, read_source, MATCH_PROBABILITIES, resolve_matching_limits, normalize_decision,
                                validate_block_coverage, block_assessment_summary, aggregate_assessment_summary,
                                MissingBlockAssessment, BLOCK_RETRY_RESERVE_TOKENS, block_retry_prompt,
-                               is_block_row_assessment)
+                               is_block_row_assessment, CARDINALITIES, cardinality_conflict)
 from gateway_provenance.matching.semantic_match_prompt import (build_block_match_prompt, with_matching_context,
                                    DEFAULT_MATCH_DEFINITION, CONTEXT_BLOCK_PROMPT_VERSION)
 from gateway_provenance.explanation.row_probability import PROBABILITY_COLUMN
@@ -66,7 +66,7 @@ def build_sparse_block_mapping(
     if (min(context_tokens, max_output_tokens, block_rows, max_pairs) < 1
             or (batch_size is not None and batch_size < 1)):
         raise ValueError("Positive limits are required")
-    if cardinality not in ("one_to_one", "many_to_many"):
+    if cardinality not in CARDINALITIES:
         raise ValueError("Unsupported cardinality")
     token_budget = limits["usable_tokens"]
     a, ah = read_source(left, left_key, left_fields, allow_empty_fields=matching_context is not None)
@@ -196,8 +196,8 @@ def build_sparse_block_mapping(
             rc = Counter(d["right_ref"] for d in matches)
             accepted, rows = [], []
             for d in audit["decisions"]:
-                conflict = cardinality == "one_to_one" and d["decision"] == "match" and (
-                    lc[d["left_ref"]] > 1 or rc[d["right_ref"]] > 1)
+                conflict = d["decision"] == "match" and cardinality_conflict(
+                    cardinality, lc[d["left_ref"]], rc[d["right_ref"]])
                 d["disposition"] = "cardinality_conflict" if conflict else d["decision"]
                 if conflict or d["decision"] != "match":
                     continue
