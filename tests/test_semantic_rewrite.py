@@ -468,3 +468,41 @@ def test_the_unresolved_policy_also_holds_in_a_chain_of_joins(tmp_path):
     edge = prepared["trace"]["joins"][0]
     assert [r["idA"] for r in edge["mapping_rows"]] == ["c1"]
     assert edge["audit"]["requests"][-1]["assessments"][-1]["status"] == "unresolved"
+
+
+def test_only_the_candidates_of_the_left_rows_are_compared(tmp_path):
+    _write(tmp_path / "drivers.csv", [
+        {"drivers_rownum": "d1", "forename": "Andy", "surname": "Linden"},
+        {"drivers_rownum": "d2", "forename": "Ben", "surname": "Pon"},
+        {"drivers_rownum": "d3", "forename": "Lewis", "surname": "Hamilton"}])
+    _write(tmp_path / "people.csv", [
+        {"people_rownum": "p1", "name": "Andy Linden", "description": "racecar driver"},
+        {"people_rownum": "p2", "name": "Andy Linden", "description": "actor"},
+        {"people_rownum": "p3", "name": "Mark Webber", "description": "actor"},
+        {"people_rownum": "p4", "name": "Lewis Hamilton", "description": "racing driver"}])
+    nearest = {"d1": ["p1", "p2"], "d3": ["p4"]}
+    asked = []
+
+    def candidates(left_table, right_table, left_rows, right_rows):
+        asked.append((left_table, right_table))
+        return {row["id"]: nearest.get(row["id"], []) for row in left_rows}
+
+    seen = []
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        seen.append((sorted(l["surname"] for l in left.values()), sorted(r["description"] for r in right.values())))
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": rref, "reason": "same driver", "decision": "match"}
+            for lref, l in left.items() for rref, r in right.items()
+            if r["name"] == f"{l['forename']} {l['surname']}" and "driver" in r["description"]]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT d.surname FROM drivers AS d JOIN people AS p ON (d.forename || ' ' || d.surname) = p.name",
+        ["drivers.csv", "people.csv"], str(tmp_path), model, candidates=candidates)
+
+    assert asked == [("drivers", "people")]
+    # One call: Linden and Hamilton with their candidates; Pon has none and is not asked about.
+    assert seen == [(["Hamilton", "Linden"], ["actor", "racecar driver", "racing driver"])]
+    assert prepared["trace"]["audit"]["no_candidate"] == ["d2"]
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("d1", "p1"), ("d3", "p4")]

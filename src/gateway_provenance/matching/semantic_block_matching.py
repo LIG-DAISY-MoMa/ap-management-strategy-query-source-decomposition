@@ -53,13 +53,18 @@ def build_sparse_block_mapping(
     output, model_call, *, batch_size=None, max_pairs=10000, context_tokens=None,
     max_output_tokens=None, cardinality="one_to_one", matching_mode=None,
     block_rows=None, model_info=None, progress=None, request_started=None,
-    matching_context=None, candidate_filter=None, unassessed="fail",
+    matching_context=None, candidate_filter=None, unassessed="fail", candidates=None,
 ):
     """Audit returned row-block decisions; publish only explicit matches.
 
     max_pairs is a legacy pair-mode option, not a total relationship-space cap.
     Blocks split for input context, explicit batch_size, or an actual output-limit
     response. We do not reserve a decision for every potential relationship.
+
+    candidates(left_rows, right_rows) -> {left id: [right ids]}, when given, replaces the
+    all-pairs blocks: each block holds up to block_rows left rows with the union of their
+    candidates. A left row without candidates is not assessed and is listed in the audit's
+    `no_candidate`.
     """
     limits = resolve_matching_limits(context_tokens, max_output_tokens)
     context_tokens, max_output_tokens = limits["context_tokens"], limits["max_output_tokens"]
@@ -111,9 +116,22 @@ def build_sparse_block_mapping(
                 plan(child)
 
     la, rb = list(left_rows.items()), list(right_rows.items())
-    for i in range(0, len(la), block_rows):
-        for j in range(0, len(rb), block_rows):
-            plan((dict(la[i:i + block_rows]), dict(rb[j:j + block_rows])))
+    no_candidate = []
+    if candidates is None:
+        for i in range(0, len(la), block_rows):
+            for j in range(0, len(rb), block_rows):
+                plan((dict(la[i:i + block_rows]), dict(rb[j:j + block_rows])))
+    else:
+        chosen = candidates(a, b)
+        ref_of = {row["id"]: ref for ref, row in right_rows.items()}
+        todo = [(ref, row) for ref, row in la if any(rid in ref_of for rid in chosen.get(row["id"]) or [])]
+        kept = {ref for ref, _ in todo}
+        no_candidate = [row["id"] for ref, row in la if ref not in kept]
+        for i in range(0, len(todo), block_rows):
+            group = todo[i:i + block_rows]
+            refs = sorted({ref_of[rid] for _, row in group for rid in chosen[row["id"]] if rid in ref_of},
+                          key=lambda ref: int(ref[1:]))
+            plan((dict(group), {ref: right_rows[ref] for ref in refs}))
     output.mkdir(parents=True, exist_ok=False)
     audit = {"status": "running", "matching_mode": "block", "prompt_version": CONTEXT_BLOCK_PROMPT_VERSION,
         "acceptance_policy": "match_only",
@@ -124,7 +142,7 @@ def build_sparse_block_mapping(
         "model": model_info or {}, "left_row_count": len(a), "right_row_count": len(b),
         "potential_relationship_count": len(a) * len(b), "batch_count": len(blocks),
         "batching": {**limits, "block_rows_cap": block_rows},
-        "pair_ids": {}, "decisions": [], "requests": []}
+        "pair_ids": {}, "decisions": [], "requests": [], "no_candidate": no_candidate}
     planned = len(blocks)
     completed = 0
     retry_blocks = set()
