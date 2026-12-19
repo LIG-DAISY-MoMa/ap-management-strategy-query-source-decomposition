@@ -38,11 +38,14 @@ ignored; existing TPCH, F1, and Wikidata source files remain versioned. Dataset
 names in API requests are unchanged. The research evaluation runners, cluster
 launchers, paper, and recorded demo material have been removed.
 
-For local development, create a virtual environment and install the package:
+For local development, create a virtual environment and install the package.
+`pip install .` alone installs only what the library modules (planning,
+matching, llm, explanation, pipelines) need: SQLGlot and requests. The gateway
+and `retrieval/` also need `requirements.txt`:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -r requirements.txt -e .
 # With the model and AP services configured:
 .venv/bin/uvicorn gateway_provenance.api.app:app --host 127.0.0.1 --port 9000
 ```
