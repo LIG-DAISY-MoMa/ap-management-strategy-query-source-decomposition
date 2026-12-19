@@ -325,6 +325,37 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
     return context
 
 
+def _group_rows(path, key, by, fields, folder):
+    """One row per distinct value of the join columns `by`, keyed by its first row's key.
+
+    A field keeps its value when every row of the group has the same one and is blank
+    (unknown) otherwise: a value that occurs once keeps its whole row (a person's birth
+    date), a value shared by several rows keeps only what they have in common.
+    Returns the new file and the row keys of each group.
+    """
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        names = {name.lower(): name for name in reader.fieldnames or []}
+        rows = list(reader)
+    if any(column.lower() not in names for column in by):
+        raise ValueError(f"Join columns {by} are not all in {path.name}")
+    by = [names[column.lower()] for column in by]
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row[column] for column in by), []).append(row)
+    folder.mkdir(exist_ok=True)
+    target = folder / path.name
+    with target.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[key, *fields])
+        writer.writeheader()
+        for members in groups.values():
+            first = members[0]
+            writer.writerow({key: first[key], **{
+                field: first[field] if all(m[field] == first[field] for m in members) else ""
+                for field in fields}})
+    return target, {members[0][key]: [m[key] for m in members] for members in groups.values()}
+
+
 # The question of an identity join found from semantic types (see join_match_definition).
 # Without the rejection rule, a value that is also the name of something broader or former
 # (a name that is also a broader region or a former state) was matched to it, or to both.
@@ -412,8 +443,15 @@ def join_match_definition(left, right, equality, schema_info=None):
 
 def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, delimiter=",", event=None,
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
-                           matching_context=None, context_tokens=None, schema_info=None, publication_dir=None):
-    """Publish the bridge only after a complete matching run. Never overwrite sources."""
+                           matching_context=None, context_tokens=None, schema_info=None, publication_dir=None,
+                           group_by_join_value=False):
+    """Publish the bridge only after a complete matching run. Never overwrite sources.
+
+    group_by_join_value: the left rows sharing a join value are assessed once (see
+    `_group_rows`) and the match is given to each of them. Cheaper when a value repeats
+    (a category shared by many rows), but two different things with one value get the same match.
+    shortcut: with query context, a group's evidence is its first row's.
+    """
     tree, left, right, join, replaced = inspect_semantic_join(sql_query)
     bucket = Path(bucket_dir)
     # Both sides must preserve real source identifiers. Coincidental overlap with
@@ -520,22 +558,38 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                 with path.open(newline="", encoding="utf-8-sig") as src, target.open("w", newline="", encoding="utf-8") as dst:
                     csv.writer(dst).writerows(csv.reader(src, delimiter=delimiter))
                 inputs[index] = target
+        groups = None
+        if group_by_join_value:
+            left_side = next(side for side in join_columns if _side_owner(side) == left.alias_or_name)
+            inputs[0], groups = _group_rows(inputs[0], left.name + "_rownum",
+                                            [column.name for column in left_side.find_all(exp.Column)],
+                                            trace["left_fields"], bucket / ("semantic_inputs_" + token))
+            trace["left_groups"] = len(groups)
         definition = join_match_definition(left, right, replaced, schema_info)
         matcher = build_contextual_mapping if matching_context is not None else build_mapping
+        context = {}
+        if matching_context is not None:
+            context = {"matching_context": matching_context, "candidate_filter": matching_context.filter_candidates}
+            if groups:
+                def keep_groups(a, b, keep=matching_context.filter_candidates):
+                    # A group stays when any of its rows passes the query's other joins.
+                    rows, b, restriction = keep([{"id": m} for row in a for m in groups[row["id"]]], b)
+                    kept = {row["id"] for row in rows}
+                    return [row for row in a if kept.intersection(groups[row["id"]])], b, restriction
+                context["candidate_filter"] = keep_groups
         audit = matcher(*inputs, left.name + "_rownum", right.name + "_rownum",
                               trace["left_fields"], trace["right_fields"], definition, run, call,
                               cardinality="many_to_many", progress=report_progress,
                               max_output_tokens=max_output_tokens, context_tokens=context_tokens,
-                              request_started=request_started,
-                              **({"matching_context": matching_context,
-                                  "candidate_filter": matching_context.filter_candidates}
-                                 if matching_context is not None else {}))
+                              request_started=request_started, **context)
         target = Path(publication_dir or bucket) / trace["mapping_file"]
         with (run / "matches.csv").open(newline="", encoding="utf-8") as src, target.open("w", newline="", encoding="utf-8") as dst:
-            reader = csv.DictReader(src)
+            matches = list(csv.DictReader(src))
+            if groups:
+                matches = [{**row, "idA": member} for row in matches for member in groups[row["idA"]]]
             mapping_rows = [
                 {**row, rownum_column: f"{mapping_table}_{index}"}
-                for index, row in enumerate(reader, start=1)
+                for index, row in enumerate(matches, start=1)
             ]
             writer = csv.DictWriter(dst, fieldnames=["idA", "idB", rownum_column, PROBABILITY_COLUMN], delimiter=delimiter)
             writer.writeheader()
@@ -584,12 +638,14 @@ def _publish_semantic_mappings(staging, bucket, filenames):
 def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, delimiter=",", event=None,
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            llm_tables=None, validate_only=False, context_tokens=None, schema_info=None,
-                           match_edge=None):
+                           match_edge=None, group_by_join_value=False):
     """Rewrite supported inner-join chains, preserving joins backed by real IDs.
 
     match_edge(left_table, right_table), when given, says which joins to match: the others
     keep their exact join (a join inside one dataset, on its own keys) and can still give
     evidence to the matched ones. None matches every join, as before.
+    group_by_join_value: assess the left rows sharing a join value once (off: one
+    assessment per row, as before).
     """
     def wanted(a, b):
         return ((llm_tables is None or a in llm_tables or b in llm_tables)
@@ -622,7 +678,8 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
         return _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call,
             delimiter=delimiter, event=event, source_backed_columns=source_backed_columns,
             max_output_tokens=max_output_tokens, source_context=source_context,
-            context_tokens=context_tokens, schema_info=schema_info)
+            context_tokens=context_tokens, schema_info=schema_info,
+            group_by_join_value=group_by_join_value)
     if any(not c.table and c.name.lower() in {"ida", "idb"} for c in tree.find_all(exp.Column)):
         raise ValueError("Qualify idA/idB columns before semantic rewriting.")
     aliases = {tables[0].alias_or_name: tables[0]}
@@ -741,7 +798,8 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                     delimiter=delimiter, event=relay, source_backed_columns=source_backed_columns,
                     max_output_tokens=max_output_tokens, source_context=source_context,
                     matching_context=contexts.get(id(join)), context_tokens=context_tokens,
-                    schema_info=schema_info, publication_dir=staging)
+                    schema_info=schema_info, publication_dir=staging,
+                    group_by_join_value=group_by_join_value)
                 trace = prepared["trace"]
                 traces.append(trace)
                 active_trace = None

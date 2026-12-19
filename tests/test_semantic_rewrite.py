@@ -330,3 +330,55 @@ def test_a_full_join_not_to_be_matched_is_kept_and_does_not_cut_candidates(tmp_p
         source_backed_columns={"people": ["person_id"], "directors": ["person_id"]})
 
     assert [(r["idA"], r["idB"]) for r in prepared["trace"]["joins"][0]["mapping_rows"]] == [("d1", "p1")]
+
+
+def test_rows_sharing_a_join_value_are_assessed_once_and_all_get_the_match(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "name": "Watkins Glen", "country": "USA"},
+        {"circuits_rownum": "c2", "name": "Indianapolis", "country": "USA"},
+        {"circuits_rownum": "c3", "name": "Silverstone", "country": "UK"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "United States"},
+        {"countries_rownum": "k2", "name": "United Kingdom"}])
+    spelled = {"USA": "United States", "UK": "United Kingdom"}
+    seen = []
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        seen.extend(left.values())
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": next(r for r, row in right.items() if row["name"] == spelled[l["country"]]),
+             "reason": "same country", "decision": "match"} for lref, l in left.items()]})
+
+    prepare_semantic_joins("SELECT c.name FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                           ["circuits.csv", "countries.csv"], str(tmp_path), model, group_by_join_value=True)
+
+    # "USA" once, with only what its circuits share; "UK" keeps its whole row.
+    assert sorted(seen, key=lambda r: r["country"]) == [
+        {"name": "Silverstone", "country": "UK"}, {"name": "", "country": "USA"}]
+    with (tmp_path / "circuits_countries.csv").open(encoding="utf-8") as f:
+        assert sorted((r["idA"], r["idB"]) for r in csv.DictReader(f)) == [("c1", "k1"), ("c2", "k1"), ("c3", "k2")]
+
+
+def test_a_group_is_kept_when_any_of_its_rows_passes_the_other_joins(tmp_path):
+    """Only the second USA circuit has a race; the group, keyed by the first, is still matched."""
+    _write(tmp_path / "races.csv", [{"races_rownum": "r1", "circuit_id": "C2"}])
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "circuit_id": "C1", "country": "USA"},
+        {"circuits_rownum": "c2", "circuit_id": "C2", "country": "USA"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United States"}])
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": r, "reason": "same", "decision": "match"}
+                                         for l in left for r in right]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT r.circuit_id FROM races AS r JOIN circuits AS c ON r.circuit_id = c.circuit_id "
+        "JOIN countries AS co ON c.country = co.name",
+        ["races.csv", "circuits.csv", "countries.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"circuits", "countries"},
+        source_backed_columns={"races": ["circuit_id"], "circuits": ["circuit_id"]}, group_by_join_value=True)
+
+    edge = prepared["trace"]["joins"][-1]
+    assert sorted((r["idA"], r["idB"]) for r in edge["mapping_rows"]) == [("c1", "k1"), ("c2", "k1")]
