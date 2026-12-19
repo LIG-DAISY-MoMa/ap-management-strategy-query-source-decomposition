@@ -7,7 +7,7 @@ import pytest
 import sqlglot
 
 from gateway_provenance.matching.semantic_join_pipeline import (
-    join_match_definition, prepare_semantic_joins, validate_semantic_query)
+    MAX_EVIDENCE, join_match_definition, prepare_semantic_joins, validate_semantic_query)
 
 ACCEPTED = [
     # A LEFT JOIN keeps the left rows that match nothing (a country with no movie).
@@ -204,3 +204,30 @@ def test_without_semantic_types_the_definition_is_unchanged():
     sql = "SELECT 1 FROM circuits AS c JOIN countries AS co ON c.country = co.name"
     assert _definition(sql, info) == _definition(sql, None)
     assert _definition(sql, info).startswith("Relationship type: association.")
+
+
+@pytest.mark.parametrize("linked, truncated", [(100, True), (MAX_EVIDENCE, False)])
+def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path, linked, truncated):
+    """A country linked to every one of its movies must not blow the prompt budget alone."""
+    _write(tmp_path / "circuits.csv", [{"circuits_rownum": "c1", "country": "USA"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United States", "country_id": "Q30"}])
+    _write(tmp_path / "movie_countries.csv", [
+        {"movie_countries_rownum": f"m{i}", "movie_id": f"Q{i}", "country_id": "Q30"} for i in range(linked)])
+    sql = ("SELECT c.country, COUNT(mc.movie_id) FROM circuits AS c "
+           "JOIN countries AS co ON c.country = co.name "
+           "JOIN movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": r, "reason": "same", "decision": "match"}
+                                         for l in left for r in right]})
+
+    prepare_semantic_joins(
+        sql, ["circuits.csv", "countries.csv", "movie_countries.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"circuits", "countries"},
+        source_backed_columns={"countries": ["country_id"], "movie_countries": ["country_id"]})
+
+    assert ('"truncated"' in prompts[0]) is truncated
+    assert prompts[0].count('"linked_from":') == MAX_EVIDENCE

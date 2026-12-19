@@ -130,6 +130,9 @@ def descriptive_fields(headers, table_schema=None):
     return [name for name in headers if name not in identifiers]
 
 
+MAX_EVIDENCE = 20  # linked rows shown per candidate
+
+
 def _query_matching_context(tree, edges, target_left, target_right, bucket, delimiter,
                             source_backed_columns, llm_tables, schema_info=None):
     """Prepare evidence lookups, never materialize or execute the query's joins.
@@ -192,7 +195,8 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
         if key in cache:
             return cache[key]
         pending, visited, evidence = [key], {key}, []
-        while pending:
+        # One row more than shown tells whether the list is partial.
+        while pending and len(evidence) <= MAX_EVIDENCE:
             current, rid = pending.pop()
             row = load(current)[rid]
             for column, other, other_column in adjacency.get(current, []):
@@ -216,6 +220,8 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                     address = (other, other_id)
                     if address in visited:
                         continue
+                    if len(evidence) > MAX_EVIDENCE:
+                        break
                     visited.add(address)
                     other_row = load(other)[other_id]
                     evidence.append({"ref": references[address],
@@ -225,6 +231,10 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                         field: other_row[field] for field in descriptive_fields(
                             list(other_row), (schema_info or {}).get(other))}})
                     pending.append(address)
+        if len(evidence) > MAX_EVIDENCE:
+            # A candidate linked to thousands of rows would exceed the prompt budget on
+            # its own; tell the model the list is partial.
+            evidence = evidence[:MAX_EVIDENCE] + [{"truncated": True, "shown": MAX_EVIDENCE}]
         cache[key] = evidence
         return evidence
 
