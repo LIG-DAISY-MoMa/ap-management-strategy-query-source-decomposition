@@ -506,3 +506,68 @@ def test_only_the_candidates_of_the_left_rows_are_compared(tmp_path):
     assert seen == [(["Hamilton", "Linden"], ["actor", "racecar driver", "racing driver"])]
     assert prepared["trace"]["audit"]["no_candidate"] == ["d2"]
     assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("d1", "p1"), ("d3", "p4")]
+
+
+def _two_dutch_rows(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "Netherlands"}, {"circuits_rownum": "c2", "country": "USA"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "Kingdom of the Netherlands"},
+        {"countries_rownum": "k2", "name": "Netherlands"},
+        {"countries_rownum": "k3", "name": "United States"}])
+
+
+def _accepts_every_plausible_row(tie_answer):
+    """Matches Netherlands with both Dutch rows; the tie-break answers `tie_answer(right rows)`."""
+    partners = {"Netherlands": {"Kingdom of the Netherlands", "Netherlands"}, "USA": {"United States"}}
+
+    def model(prompt):
+        if "A left row names at most one right row" in prompt:
+            right = json.loads(prompt.split("RIGHT ROWS\n", 1)[1].split("\n\nAnswer with JSON", 1)[0])
+            return json.dumps({"choice": tie_answer(right), "reason": "the country itself"})
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [
+            {"left_ref": l, "right_ref": r, "reason": "same country", "decision": "match"}
+            for l, lrow in left.items() for r, rrow in right.items() if rrow["name"] in partners[lrow["country"]]]})
+    return model
+
+
+def _named(name):
+    return lambda right: next((ref for ref, row in right.items() if row["name"] == name), None)
+
+
+REFUSED_BOTH = [("c2", "k3")], ["cardinality_conflict", "cardinality_conflict", "match"]
+
+
+@pytest.mark.parametrize("tie_break, answer, expected, dispositions", [
+    # Not the row with the same name: the model chooses (here the kingdom, to show it).
+    (True, _named("Kingdom of the Netherlands"), [("c1", "k1"), ("c2", "k3")], ["match", "match", "tie_break_dropped"]),
+    (True, _named(None), *REFUSED_BOTH),
+    (True, lambda right: [next(iter(right))], *REFUSED_BOTH),   # not a reference: as if unreadable
+    (False, _named("Netherlands"), *REFUSED_BOTH),
+])
+def test_a_value_matched_to_several_rows_is_settled_by_one_more_question(tmp_path, tie_break, answer, expected, dispositions):
+    _two_dutch_rows(tmp_path)
+    prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), _accepts_every_plausible_row(answer),
+                                      cardinality="many_to_one", tie_break=tie_break)
+
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == expected
+    assert sorted(d["disposition"] for d in prepared["trace"]["audit"]["decisions"]) == dispositions
+    assert len(prepared["trace"]["audit"].get("tie_breaks", [])) == (1 if tie_break else 0)
+
+
+def test_the_tie_break_also_holds_in_a_chain_of_joins(tmp_path):
+    """Three tables: the matched join goes through the sparse block matcher."""
+    _two_dutch_rows(tmp_path)
+    _write(tmp_path / "movie_countries.csv", [{"movie_countries_rownum": "m1", "movie_id": "Q1", "name": "Netherlands"}])
+    prepared = prepare_semantic_joins(
+        "SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name "
+        "LEFT JOIN movie_countries AS mc ON mc.name = co.name",
+        ["circuits.csv", "countries.csv", "movie_countries.csv"], str(tmp_path),
+        _accepts_every_plausible_row(_named("Netherlands")),
+        match_edge=lambda a, b: {a, b} == {"circuits", "countries"}, cardinality="many_to_one", tie_break=True)
+
+    edge = prepared["trace"]["joins"][0]
+    assert sorted((r["idA"], r["idB"]) for r in edge["mapping_rows"]) == [("c1", "k2"), ("c2", "k3")]
+    assert [t["choice"] for t in edge["audit"]["tie_breaks"]] == ["r1"]

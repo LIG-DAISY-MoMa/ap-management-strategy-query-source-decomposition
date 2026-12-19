@@ -8,7 +8,7 @@ from gateway_provenance.matching.semantic_matching import (build_mapping, read_s
                                validate_block_coverage, block_assessment_summary, aggregate_assessment_summary,
                                MissingBlockAssessment, BLOCK_RETRY_RESERVE_TOKENS, block_retry_prompt,
                                is_block_row_assessment, CARDINALITIES, cardinality_conflict,
-                               unresolved_coverage)
+                               unresolved_coverage, break_ties)
 from gateway_provenance.matching.semantic_match_prompt import (build_block_match_prompt, with_matching_context,
                                    DEFAULT_MATCH_DEFINITION, CONTEXT_BLOCK_PROMPT_VERSION)
 from gateway_provenance.explanation.row_probability import PROBABILITY_COLUMN
@@ -54,6 +54,7 @@ def build_sparse_block_mapping(
     max_output_tokens=None, cardinality="one_to_one", matching_mode=None,
     block_rows=None, model_info=None, progress=None, request_started=None,
     matching_context=None, candidate_filter=None, unassessed="fail", candidates=None,
+    tie_break=False,
 ):
     """Audit returned row-block decisions; publish only explicit matches.
 
@@ -213,10 +214,18 @@ def build_sparse_block_mapping(
             audit["status"] = "dry_run"
         else:
             matches = [d for d in audit["decisions"] if d["decision"] == "match"]
+            dropped = break_ties(
+                matches, lambda d: (left_rows[d["left_ref"]]["id"], left_rows[d["left_ref"]]["attributes"]),
+                lambda d: right_rows[d["right_ref"]]["attributes"], definition,
+                model_call if tie_break else None, cardinality, audit)
+            matches = [d for d in matches if d["pair_id"] not in dropped]
             lc = Counter(d["left_ref"] for d in matches)
             rc = Counter(d["right_ref"] for d in matches)
             accepted, rows = [], []
             for d in audit["decisions"]:
+                if d["pair_id"] in dropped:
+                    d["disposition"] = "tie_break_dropped"
+                    continue
                 conflict = d["decision"] == "match" and cardinality_conflict(
                     cardinality, lc[d["left_ref"]], rc[d["right_ref"]])
                 d["disposition"] = "cardinality_conflict" if conflict else d["decision"]
