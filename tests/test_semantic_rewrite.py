@@ -149,3 +149,58 @@ def test_only_the_joins_the_caller_asks_for_are_matched(tmp_path):
     assert [j.this.name for j in joins] == ["circuits_countries", "countries", "movie_countries"]
     assert joins[2].args["on"].sql() == "co.country_id = mc.country_id"
     assert len(calls) == 1
+
+
+TYPED = {
+    "circuits": {"semantic_types": {"country": "country name", "name": "circuit name", "circuitId": "country name"},
+                 "descriptions": {"country": "The country of the circuit."}},
+    "countries": {"semantic_types": {"name": "country name", "country_id": "country name"},
+                  "descriptions": {"name": "The name of the country."}},
+    "drivers": {"semantic_types": {"forename": "person name", "surname": "person name", "nationality": "nationality"}},
+    "people": {"semantic_types": {"name": "person name"}},
+}
+
+
+def _definition(sql, info=TYPED):
+    tree = sqlglot.parse_one(sql)
+    join = tree.args["joins"][0]
+    return join_match_definition(tree.args["from_"].this, join.this, join.args["on"], info)
+
+
+@pytest.mark.parametrize("on", ["c.country = co.name", "co.name = c.country", "CAST(c.country AS TEXT) = co.name"])
+def test_two_sides_of_one_semantic_type_are_an_identity(on):
+    definition = _definition(f"SELECT 1 FROM circuits AS c JOIN countries AS co ON {on}")
+    assert definition.startswith("Relationship type: identity.")
+    # The left table's side first, each with its description.
+    assert "circuits.country (The country of the circuit) against countries.name (The name of the country)" in definition
+
+
+def test_a_concatenation_of_columns_of_one_type_has_that_type():
+    definition = _definition("SELECT 1 FROM drivers AS d JOIN people AS p ON (d.forename || ' ' || d.surname) = p.name")
+    assert definition.startswith("Relationship type: identity.")
+    assert "drivers.forename || ' ' || surname against people.name" in definition
+
+
+@pytest.mark.parametrize("on", [
+    "c.name = co.name",                                 # circuit name against country name
+    "(d.forename || ' ' || d.nationality) = p.name",    # columns of two types
+    "c.circuitId = co.country_id",                      # identifiers: a key names nothing
+    "c.lat = co.name",                                  # no type
+])
+def test_anything_else_stays_an_association(on):
+    table = "drivers AS d JOIN people AS p" if "d." in on else "circuits AS c JOIN countries AS co"
+    assert _definition(f"SELECT 1 FROM {table} ON {on}").startswith("Relationship type: association.")
+
+
+def test_a_written_relationship_description_wins_over_types():
+    info = {**TYPED, "circuits": {**TYPED["circuits"], "relationship_descriptions": {"country": {
+        "target": "countries.name", "kind": "association", "description": "Where the circuit is."}}}}
+    definition = _definition("SELECT 1 FROM circuits AS c JOIN countries AS co ON c.country = co.name", info)
+    assert definition.startswith("Relationship type: association.") and "Where the circuit is." in definition
+
+
+def test_without_semantic_types_the_definition_is_unchanged():
+    info = {"circuits": {"columns": ["country"]}, "countries": {"columns": ["name"]}}
+    sql = "SELECT 1 FROM circuits AS c JOIN countries AS co ON c.country = co.name"
+    assert _definition(sql, info) == _definition(sql, None)
+    assert _definition(sql, info).startswith("Relationship type: association.")
