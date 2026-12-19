@@ -137,7 +137,7 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
     """
     source_columns = source_backed_columns or {}
     endpoints = {target_left.name, target_right.name}
-    adjacency, records, indexes, cache, references = {}, {}, {}, {}, {}
+    adjacency, necessary, records, indexes, cache, references = {}, {}, {}, {}, {}, {}
     relationships = []
     context_allowed = None
     for join, equality, left, right, _ in edges:
@@ -163,6 +163,9 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
             continue
         adjacency.setdefault(ta, []).append((a.name, tb, b.name))
         adjacency.setdefault(tb, []).append((b.name, ta, a.name))
+        if not _is_left_join(join):
+            necessary.setdefault(ta, []).append((a.name, tb, b.name))
+            necessary.setdefault(tb, []).append((b.name, ta, a.name))
         relationships.append(equality.sql())
 
     def load(table):
@@ -260,13 +263,15 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
     def filter_candidates(left_rows, right_rows):
         """Propagate necessary source equalities without constructing joined rows."""
         nonlocal context_allowed
+        # A LEFT JOIN preserves every row on its left side, so its edge must not
+        # be treated as a necessary restriction during candidate filtering.
         reachable, pending = set(), [target_left.name, target_right.name]
         while pending:
             table = pending.pop()
-            if table in reachable or table not in adjacency:
+            if table in reachable or table not in necessary:
                 continue
             reachable.add(table)
-            pending.extend(other for _, other, _ in adjacency[table])
+            pending.extend(other for _, other, _ in necessary[table])
         allowed = {table: set(load(table)) for table in reachable}
         for table, rows in ((target_left.name, left_rows), (target_right.name, right_rows)):
             if table in allowed:
@@ -289,7 +294,7 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
         while changed:
             changed = False
             for table in reachable:
-                for column, other, other_column in adjacency[table]:
+                for column, other, other_column in necessary[table]:
                     other_rows = load(other)
                     if any(other_column not in other_rows[rid] for rid in allowed[other]):
                         raise ValueError(f"Missing context column {other}.{other_column}")

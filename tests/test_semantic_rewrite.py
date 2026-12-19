@@ -511,3 +511,60 @@ def test_an_unreadable_answer_gives_no_rows_and_no_rating():
     assert rows == []
     rating = assess_internal_rows("q", [{"id": 1, "title": "Jaws"}], lambda prompt: "{}")
     assert rating["level"] == "unknown" and rating["row_assessments"] == []
+
+
+# L15: a LEFT JOIN edge gives evidence but does not cut candidates
+
+def test_a_left_joined_table_does_not_cut_the_candidates(tmp_path):
+    """A target edge plus two LEFT JOINs from the right table: a right row present in
+    only one of the two left-joined tables must still be a candidate."""
+    _write(tmp_path / "drivers.csv", [{"drivers_rownum": "d1", "forename": "Lewis"}])
+    _write(tmp_path / "people.csv", [{"people_rownum": "p1", "name": "Lewis", "person_id": "P1"}])
+    _write(tmp_path / "movie_cast.csv", [{"movie_cast_rownum": "mc1", "person_id": "P1", "movie_id": "M1"}])
+    _write(tmp_path / "directors.csv", [{"directors_rownum": "md1", "person_id": "P2", "movie_id": "M2"}])
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    sql = ("SELECT d.forename FROM drivers AS d "
+           "JOIN people AS p ON d.forename = p.name "
+           "LEFT JOIN movie_cast AS c ON c.person_id = p.person_id "
+           "LEFT JOIN directors AS dr ON dr.person_id = p.person_id")
+    prepared = prepare_semantic_joins(
+        sql,
+        ["drivers.csv", "people.csv", "movie_cast.csv", "directors.csv"],
+        str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"drivers", "people"},
+        source_backed_columns={"people": ["person_id"], "movie_cast": ["person_id"], "directors": ["person_id"]})
+
+    restriction = prepared["trace"]["joins"][0]["audit"]["candidate_restriction"]
+    assert restriction["left_after"] == 1
+    assert restriction["right_after"] == 1
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["joins"][0]["mapping_rows"]) == [("d1", "p1")]
+
+
+def test_an_inner_joined_table_still_cuts_the_candidates(tmp_path):
+    """Same shape with plain JOINs: the right row present in only one table is removed."""
+    _write(tmp_path / "drivers.csv", [{"drivers_rownum": "d1", "forename": "Lewis"}])
+    _write(tmp_path / "people.csv", [{"people_rownum": "p1", "name": "Lewis", "person_id": "P1"}])
+    _write(tmp_path / "movie_cast.csv", [{"movie_cast_rownum": "mc1", "person_id": "P1", "movie_id": "M1"}])
+    _write(tmp_path / "directors.csv", [{"directors_rownum": "md1", "person_id": "P2", "movie_id": "M2"}])
+
+    def model(prompt):
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same name", "decision": "match"}]})
+
+    sql = ("SELECT d.forename FROM drivers AS d "
+           "JOIN people AS p ON d.forename = p.name "
+           "JOIN movie_cast AS c ON c.person_id = p.person_id "
+           "JOIN directors AS dr ON dr.person_id = p.person_id")
+    prepared = prepare_semantic_joins(
+        sql,
+        ["drivers.csv", "people.csv", "movie_cast.csv", "directors.csv"],
+        str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"drivers", "people"},
+        source_backed_columns={"people": ["person_id"], "movie_cast": ["person_id"], "directors": ["person_id"]})
+
+    restriction = prepared["trace"]["joins"][0]["audit"]["candidate_restriction"]
+    assert restriction["left_after"] == 1
+    assert restriction["right_after"] == 0
+    assert prepared["trace"]["joins"][0]["mapping_rows"] == []
