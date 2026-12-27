@@ -344,7 +344,9 @@ def _group_rows(path, key, by, fields, folder):
     for row in rows:
         groups.setdefault(tuple(row[column] for column in by), []).append(row)
     folder.mkdir(exist_ok=True)
-    target = folder / path.name
+    # Its own name: `path` may be a comma copy in this same folder, still read when the
+    # grouping is not used.
+    target = folder / ("grouped_" + path.name)
     with target.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=[key, *fields])
         writer.writeheader()
@@ -354,6 +356,17 @@ def _group_rows(path, key, by, fields, folder):
                 field: first[field] if all(m[field] == first[field] for m in members) else ""
                 for field in fields}})
     return target, {members[0][key]: [m[key] for m in members] for members in groups.values()}
+
+
+def _members(rows, groups):
+    """The rows of each group, by id; each row alone when its side is not grouped (None)."""
+    return [{"id": m} for row in rows for m in (groups[row["id"]] if groups else [row["id"]])]
+
+
+def _kept_groups(rows, groups, passed):
+    """The rows whose group has a row among `passed` (the row itself when not grouped)."""
+    ids = {row["id"] for row in passed}
+    return [row for row in rows if ids.intersection(groups[row["id"]] if groups else [row["id"]])]
 
 
 # The question of an identity join found from semantic types (see join_match_definition).
@@ -451,6 +464,8 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
     group_by_join_value: the left rows sharing a join value are assessed once (see
     `_group_rows`) and the match is given to each of them. Cheaper when a value repeats
     (a category shared by many rows), but two different things with one value get the same match.
+    The right rows are grouped too when their values repeat (half as many values as rows or
+    fewer): each matched value then goes to every right row holding it.
     shortcut: with query context, a group's evidence is its first row's.
     """
     tree, left, right, join, replaced = inspect_semantic_join(sql_query)
@@ -559,13 +574,24 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                 with path.open(newline="", encoding="utf-8-sig") as src, target.open("w", newline="", encoding="utf-8") as dst:
                     csv.writer(dst).writerows(csv.reader(src, delimiter=delimiter))
                 inputs[index] = target
-        groups = None
+        groups = right_groups = None
         if group_by_join_value:
-            left_side = next(side for side in join_columns if _side_owner(side) == left.alias_or_name)
-            inputs[0], groups = _group_rows(inputs[0], left.name + "_rownum",
-                                            [column.name for column in left_side.find_all(exp.Column)],
-                                            trace["left_fields"], bucket / ("semantic_inputs_" + token))
+            folder = bucket / ("semantic_inputs_" + token)
+            sides = {_side_owner(side): side for side in join_columns}
+            by = lambda table: [column.name for column in sides[table.alias_or_name].find_all(exp.Column)]
+            inputs[0], groups = _group_rows(inputs[0], left.name + "_rownum", by(left),
+                                            trace["left_fields"], folder)
             trace["left_groups"] = len(groups)
+            grouped, right_groups = _group_rows(inputs[1], right.name + "_rownum", by(right),
+                                                trace["right_fields"], folder)
+            # A right value two rows or more share on average names a category (a country of
+            # birth), not one thing: the values are matched, and a match goes to every row of the
+            # value. Rows that are mostly one per value (people by name) keep their own evidence.
+            if 2 * len(right_groups) <= sum(map(len, right_groups.values())):
+                inputs[1] = grouped
+                trace["right_groups"] = len(right_groups)
+            else:
+                right_groups = None
         definition = join_match_definition(left, right, replaced, schema_info)
         matcher = build_contextual_mapping if matching_context is not None else build_mapping
         context = {}
@@ -574,9 +600,8 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
             if groups:
                 def keep_groups(a, b, keep=matching_context.filter_candidates):
                     # A group stays when any of its rows passes the query's other joins.
-                    rows, b, restriction = keep([{"id": m} for row in a for m in groups[row["id"]]], b)
-                    kept = {row["id"] for row in rows}
-                    return [row for row in a if kept.intersection(groups[row["id"]])], b, restriction
+                    rows, other, restriction = keep(_members(a, groups), _members(b, right_groups))
+                    return _kept_groups(a, groups, rows), _kept_groups(b, right_groups, other), restriction
                 context["candidate_filter"] = keep_groups
         if tie_break:
             context["tie_break"] = True
@@ -594,6 +619,12 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
             matches = list(csv.DictReader(src))
             if groups:
                 matches = [{**row, "idA": member} for row in matches for member in groups[row["idA"]]]
+            if right_groups:
+                # shortcut: one match decision becomes a row per pair of member rows, each with the
+                # decision's probability, and Explain SQL takes rows as independent: an answer row
+                # resting on several of them (DISTINCT, EXISTS) gets a probability above the
+                # decision's. The left groups did this already, on fewer rows.
+                matches = [{**row, "idB": member} for row in matches for member in right_groups[row["idB"]]]
             mapping_rows = [
                 {**row, rownum_column: f"{mapping_table}_{index}"}
                 for index, row in enumerate(matches, start=1)
@@ -652,8 +683,8 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     match_edge(left_table, right_table), when given, says which joins to match: the others
     keep their exact join (a join inside one dataset, on its own keys) and can still give
     evidence to the matched ones. None matches every join, as before.
-    group_by_join_value: assess the left rows sharing a join value once (off: one
-    assessment per row, as before).
+    group_by_join_value: assess the left rows sharing a join value once, and the right rows
+    too when their values repeat (off: one assessment per row, as before).
     cardinality ("many_to_many", the default, "many_to_one", "one_to_one") and unassessed
     ("fail", the default, or "unresolved"): see `build_mapping`.
     candidates(left_table, right_table, left_rows, right_rows): the right rows each left row

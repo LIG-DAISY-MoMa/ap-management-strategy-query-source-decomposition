@@ -78,9 +78,9 @@ def test_an_expression_side_finds_its_relationship_description():
     assert "The same person." in definition
 
 
-def _write(path, rows):
+def _write(path, rows, delimiter=","):
     with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter=delimiter)
         writer.writeheader()
         writer.writerows(rows)
 
@@ -358,6 +358,85 @@ def test_rows_sharing_a_join_value_are_assessed_once_and_all_get_the_match(tmp_p
         {"name": "Silverstone", "country": "UK"}, {"name": "", "country": "USA"}]
     with (tmp_path / "circuits_countries.csv").open(encoding="utf-8") as f:
         assert sorted((r["idA"], r["idB"]) for r in csv.DictReader(f)) == [("c1", "k1"), ("c2", "k1"), ("c3", "k2")]
+
+
+def test_right_rows_sharing_a_value_are_assessed_once_and_each_gets_the_match(tmp_path):
+    """Two people per country on the right: the model sees each country once, and the
+    mapping links every person of the matched country."""
+    _write(tmp_path / "sites.csv", [
+        {"sites_rownum": "s1", "country": "USA"}, {"sites_rownum": "s2", "country": "UK"}])
+    _write(tmp_path / "persons.csv", [
+        {"persons_rownum": "p1", "name": "Ann", "born_in": "USA"},
+        {"persons_rownum": "p2", "name": "Bob", "born_in": "USA"},
+        {"persons_rownum": "p3", "name": "Cid", "born_in": "United Kingdom"},
+        {"persons_rownum": "p4", "name": "Dee", "born_in": "United Kingdom"}])
+    spelled = {"USA": "USA", "UK": "United Kingdom"}
+    seen = []
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        seen.extend(right.values())
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": next(r for r, row in right.items() if row["born_in"] == spelled[l["country"]]),
+             "reason": "same country", "decision": "match"} for lref, l in left.items()]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT s.country, COUNT(*) FROM sites AS s JOIN persons AS p ON s.country = p.born_in GROUP BY s.country",
+        ["sites.csv", "persons.csv"], str(tmp_path), model, group_by_join_value=True, cardinality="many_to_one")
+
+    # Each country once, without the names its people do not share.
+    assert sorted(seen, key=lambda r: r["born_in"]) == [
+        {"name": "", "born_in": "USA"}, {"name": "", "born_in": "United Kingdom"}]
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [
+        ("s1", "p1"), ("s1", "p2"), ("s2", "p3"), ("s2", "p4")]
+
+
+@pytest.mark.parametrize("delimiter", [",", ";"])
+def test_right_rows_mostly_one_per_value_stay_apart(tmp_path, delimiter):
+    """Two of three people share a name: each still comes with its own row (also when the
+    files are first copied as comma CSV, into the folder the grouped rows are written to)."""
+    _write(tmp_path / "sites.csv", [{"sites_rownum": "s1", "owner": "Ann"}], delimiter)
+    _write(tmp_path / "persons.csv", [
+        {"persons_rownum": "p1", "name": "Ann", "born_in": "USA"},
+        {"persons_rownum": "p2", "name": "Bob", "born_in": "USA"},
+        {"persons_rownum": "p3", "name": "Ann", "born_in": "Peru"}], delimiter)
+    seen = []
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        seen.extend(right.values())
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": None, "reason": "none", "decision": "unmatch"}
+                                         for l in left]})
+
+    prepare_semantic_joins("SELECT s.owner FROM sites AS s JOIN persons AS p ON s.owner = p.name",
+                           ["sites.csv", "persons.csv"], str(tmp_path), model, group_by_join_value=True,
+                           delimiter=delimiter)
+
+    assert sorted(r["born_in"] for r in seen) == ["Peru", "USA", "USA"]
+
+
+def test_a_right_group_is_kept_when_any_of_its_rows_passes_the_other_joins(tmp_path):
+    """Only the second USA person has an award; the group, keyed by the first, is still matched."""
+    _write(tmp_path / "sites.csv", [{"sites_rownum": "s1", "country": "USA"}])
+    _write(tmp_path / "persons.csv", [
+        {"persons_rownum": "p1", "person_id": "P1", "born_in": "USA"},
+        {"persons_rownum": "p2", "person_id": "P2", "born_in": "USA"}])
+    _write(tmp_path / "awards.csv", [{"awards_rownum": "a1", "person_id": "P2"}])
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": r, "reason": "same", "decision": "match"}
+                                         for l in left for r in right]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT s.country FROM sites AS s JOIN persons AS p ON s.country = p.born_in "
+        "JOIN awards AS a ON a.person_id = p.person_id",
+        ["sites.csv", "persons.csv", "awards.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"sites", "persons"},
+        source_backed_columns={"persons": ["person_id"], "awards": ["person_id"]}, group_by_join_value=True)
+
+    edge = prepared["trace"]["joins"][0]
+    assert sorted((r["idA"], r["idB"]) for r in edge["mapping_rows"]) == [("s1", "p1"), ("s1", "p2")]
 
 
 def test_a_group_is_kept_when_any_of_its_rows_passes_the_other_joins(tmp_path):
