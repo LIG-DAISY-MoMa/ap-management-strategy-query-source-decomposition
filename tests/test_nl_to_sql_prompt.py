@@ -18,3 +18,4 @@ def test_the_prompt_carries_the_join_rules():
     assert answer["sql"].startswith("SELECT p.name")
     assert "Tables of different datasets share no keys" in prompts[0]
     assert "do not also filter on free-text description columns" in prompts[0]
+    assert "a flat SELECT filters before it limits" in prompts[0]
