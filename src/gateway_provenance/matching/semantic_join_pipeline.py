@@ -469,7 +469,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            matching_context=None, context_tokens=None, schema_info=None, publication_dir=None,
                            group_by_join_value=False, cardinality="many_to_many", unassessed="fail",
-                           candidates=None, tie_break=False):
+                           candidates=None, tie_break=False, batch_size=None):
     """Publish the bridge only after a complete matching run. Never overwrite sources.
 
     group_by_join_value: the left rows sharing a join value are assessed once (see
@@ -623,6 +623,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         audit = matcher(*inputs, left.name + "_rownum", right.name + "_rownum",
                               trace["left_fields"], trace["right_fields"], definition, run, call,
                               cardinality=cardinality, unassessed=unassessed, progress=report_progress,
+                              batch_size=batch_size,
                               max_output_tokens=max_output_tokens, context_tokens=context_tokens,
                               request_started=request_started, **context)
         target = Path(publication_dir or bucket) / trace["mapping_file"]
@@ -688,7 +689,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            llm_tables=None, validate_only=False, context_tokens=None, schema_info=None,
                            match_edge=None, group_by_join_value=False, cardinality="many_to_many",
-                           unassessed="fail", candidates=None, tie_break=False):
+                           unassessed="fail", candidates=None, tie_break=False, batch_size=None):
     """Rewrite supported inner-join chains, preserving joins backed by real IDs.
 
     match_edge(left_table, right_table), when given, says which joins to match: the others
@@ -703,6 +704,9 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     tie_break: when the model matches a left row with several right rows and the cardinality
     refuses that, one more call asks it to choose the single row it names (or none). Off: all
     refused, as before.
+    batch_size: at most this many left x right rows in one call (see `build_mapping`). A
+    model can miss matches in a long list of candidates that still fits its context. None: as
+    many as the context holds, as before.
     """
     def wanted(a, b):
         return ((llm_tables is None or a in llm_tables or b in llm_tables)
@@ -737,7 +741,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             max_output_tokens=max_output_tokens, source_context=source_context,
             context_tokens=context_tokens, schema_info=schema_info,
             group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-            candidates=candidates, tie_break=tie_break)
+            candidates=candidates, tie_break=tie_break, batch_size=batch_size)
     if any(not c.table and c.name.lower() in {"ida", "idb"} for c in tree.find_all(exp.Column)):
         raise ValueError("Qualify idA/idB columns before semantic rewriting.")
     aliases = {tables[0].alias_or_name: tables[0]}
@@ -858,7 +862,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                     matching_context=contexts.get(id(join)), context_tokens=context_tokens,
                     schema_info=schema_info, publication_dir=staging,
                     group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-                    candidates=candidates, tie_break=tie_break)
+                    candidates=candidates, tie_break=tie_break, batch_size=batch_size)
                 trace = prepared["trace"]
                 traces.append(trace)
                 active_trace = None

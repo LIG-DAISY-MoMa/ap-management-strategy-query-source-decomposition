@@ -684,3 +684,30 @@ def test_the_tie_break_also_holds_in_a_chain_of_joins(tmp_path):
     edge = prepared["trace"]["joins"][0]
     assert sorted((r["idA"], r["idB"]) for r in edge["mapping_rows"]) == [("c1", "k2"), ("c2", "k3")]
     assert [t["choice"] for t in edge["audit"]["tie_breaks"]] == ["r1"]
+
+
+@pytest.mark.parametrize("candidates", [None, lambda a, b, left, right: {row["id"]: [r["id"] for r in right] for row in left}])
+def test_batch_size_caps_the_rows_one_call_compares(tmp_path, candidates):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "France"}, {"circuits_rownum": "c2", "country": "Japan"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": f"k{i}", "name": name}
+                                        for i, name in enumerate(["Japan", "Spain", "France", "Italy"], 1)])
+    seen = []
+
+    def model(prompt):
+        left, right = _rows_of(prompt)
+        seen.append((len(left), len(right)))
+        decisions = []
+        for lref, row in left.items():
+            partner = next((rref for rref, r in right.items() if r["name"] == row["country"]), None)
+            decisions.append({"left_ref": lref, "right_ref": partner, "reason": "same country" if partner else "none here",
+                              "decision": "match" if partner else "unmatch"})
+        return json.dumps({"decisions": decisions})
+
+    prepared = prepare_semantic_joins("SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+                                      ["circuits.csv", "countries.csv"], str(tmp_path), model,
+                                      candidates=candidates, batch_size=4)
+
+    # 2 x 4 rows fit one call; at most 4 per call, the countries are shown in two halves.
+    assert seen == [(2, 2), (2, 2)]
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("c1", "k3"), ("c2", "k1")]
