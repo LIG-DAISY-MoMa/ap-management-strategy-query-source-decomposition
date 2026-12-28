@@ -76,9 +76,10 @@ def test_a_failing_model_call_is_not_taken_for_an_empty_answer():
 
 def test_each_column_gets_one_type_unless_its_values_are_not_all_of_one_kind():
     rows = [{"name": "Rome", "big": True, "area": 1285.0, "rank": "1", "capital": "Yes", "code": "00118",
-             "phone": "+3906", "odd": "nan", "long": "12345678901234567891", "mixed": "north"},
+             "phone": "+3906", "odd": "nan", "long": "12345678901234567891", "mixed": "north", "port": "1",
+             "bits": "1"},
             {"name": "Milan", "big": "no", "area": "181.8", "rank": "2", "capital": "no", "code": "20121",
-             "phone": "+3902", "odd": "1", "long": "1", "mixed": 3}]
+             "phone": "+3902", "odd": "1", "long": "1", "mixed": 3, "port": False, "bits": "0"}]
     normalize_columns(rows, [c for c in rows[0] if c != "name"])
     assert [(r["big"], r["area"], r["rank"], r["capital"]) for r in rows] == [(True, 1285.0, 1, True),
                                                                                (False, 181.8, 2, False)]
@@ -87,3 +88,5 @@ def test_each_column_gets_one_type_unless_its_values_are_not_all_of_one_kind():
     assert [(r["code"], r["phone"], r["odd"], r["mixed"]) for r in rows] == [("00118", "+3906", "nan", "north"),
                                                                               ("20121", "+3902", "1", 3)]
     assert rows[0]["long"] == 12345678901234567891 and rows[0]["name"] == "Rome"
+    # "1" and "0" are booleans next to a boolean, and numbers in a column of digits alone.
+    assert [(r["port"], r["bits"]) for r in rows] == [(True, 1), (False, 0)]

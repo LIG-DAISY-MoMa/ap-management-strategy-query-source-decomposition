@@ -75,6 +75,9 @@ def parse_internal_rows(text: str, output_columns: Optional[List[str]]) -> List[
 
 
 BOOL_WORDS = {"true": True, "false": False, "yes": True, "no": False}
+# 1 and 0 are booleans only in a column that also holds a boolean or one of the words above:
+# a column of 1s and 0s alone stays numeric.
+BOOL_DIGITS = {"1": True, "0": False}
 
 # A number as written in a table: no "+", no "_", no leading zero ("007" is a code).
 _NUMBER = re.compile(r"\s*-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?\s*")
@@ -83,7 +86,7 @@ _NUMBER = re.compile(r"\s*-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?\s*")
 def normalize_columns(rows: List[Dict[str, Any]], columns: List[str]) -> None:
     """Give each of these columns one JSON type, in place.
 
-    A model can answer true for one row and "Yes" for the next. A column mixing types loads
+    A model can answer true for one row, "Yes" or "1" for the next. A column mixing types loads
     as text in a reader that gives each CSV column one type, where a `= TRUE` or numeric
     comparison then fails. Boolean-like and numeric mixes are coerced to the typed side, and
     so is a column the model wrote all as text ("4.909", "Yes"): which run gets a typed
@@ -92,12 +95,13 @@ def normalize_columns(rows: List[Dict[str, Any]], columns: List[str]) -> None:
     """
     for c in columns:
         present = [r[c] for r in rows if r.get(c) is not None]
-        if present and all(
-                isinstance(v, bool) or (isinstance(v, str) and v.strip().lower() in BOOL_WORDS)
-                for v in present):
+        keys = [v if isinstance(v, bool) else str(v).strip().lower() for v in present]
+        if any(isinstance(k, bool) or k in BOOL_WORDS for k in keys) and all(
+                isinstance(k, bool) or k in BOOL_WORDS or k in BOOL_DIGITS for k in keys):
             for r in rows:
-                if isinstance(r.get(c), str):
-                    r[c] = BOOL_WORDS[r[c].strip().lower()]
+                if r.get(c) is not None and not isinstance(r[c], bool):
+                    key = str(r[c]).strip().lower()
+                    r[c] = BOOL_WORDS.get(key, BOOL_DIGITS.get(key))
         elif present and all(_is_number(v) or _is_numeric_str(v) for v in present):
             for r in rows:
                 if isinstance(r.get(c), str):
