@@ -398,13 +398,24 @@ def _extract_predicates(tree: exp.Select, alias_map: Dict[str, str]) -> List[Pre
 
     preds = _flatten_and_conditions(where.this)
     out: List[PredicateSpec] = []
+    # A table an outer join pads with NULL rows: a WHERE predicate on it (b.id IS NULL after
+    # a LEFT JOIN b) also sees the padded rows, so it cannot run on the table's own rows.
+    joined, padded = [t["name"] for t in _extract_base_tables(tree)], set()
+    for join in tree.args.get("joins") or []:
+        side = str(join.args.get("side") or "").upper()
+        table = _extract_table_name(join.this) if isinstance(join.this, exp.Table) else None
+        if side in ("RIGHT", "FULL"):
+            padded.update(joined)
+        if side in ("LEFT", "FULL") and table:
+            padded.add(table)
+        joined.append(table)
 
     for pred in preds:
         cols = [_normalize_column(col, alias_map) for col in pred.find_all(exp.Column)]
         tables = sorted({c.table_name for c in cols if c.table_name is not None})
 
         sql_upper = pred.sql().upper()
-        pushable = len(tables) == 1
+        pushable = len(tables) == 1 and tables[0] not in padded
 
         out.append(
             PredicateSpec(
