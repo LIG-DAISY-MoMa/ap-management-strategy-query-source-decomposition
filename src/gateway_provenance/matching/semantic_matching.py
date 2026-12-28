@@ -349,7 +349,10 @@ def aggregate_assessment_summary(requests):
 
 
 def model_from_env(provider: str, model: str, *, context_tokens=None, max_output_tokens=None) -> Callable[[str], str]:
-    """Use the gateway's environment conventions without loading its services."""
+    """Use the gateway's environment conventions without loading its services.
+
+    Every prompt here asks for JSON: the call returns the answer cleaned by `model_answer`.
+    """
     if provider not in ("ollama", "openai", "openai-compatible"):
         raise ValueError("Unsupported provider")
 
@@ -366,7 +369,7 @@ def model_from_env(provider: str, model: str, *, context_tokens=None, max_output
                 timeout=(5, float(os.getenv("OLLAMA_REQUEST_TIMEOUT", "700"))),
             )
             response.raise_for_status()
-            return response.json()["response"]
+            return model_answer(response.json()["response"])
         base = os.getenv("LLM_API_BASE", "").rstrip("/")
         if not base:
             raise ValueError("LLM_API_BASE is required for openai-compatible calls")
@@ -383,9 +386,22 @@ def model_from_env(provider: str, model: str, *, context_tokens=None, max_output
             verify=os.getenv("LLM_SSL_VERIFY", "true").lower() not in ("0", "false", "no"),
         )
         response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
+        return model_answer(response.json()["choices"][0]["message"]["content"])
 
     return call
+
+
+def model_answer(text: str | None) -> str:
+    """The answer without a reasoning block or a code fence around it.
+
+    A reasoning model can write ``<think>...</think>`` before its JSON, and a chat model can
+    wrap the JSON in a fenced block. A raw control character (a newline inside a reason),
+    which JSON allows nowhere inside a string, becomes a space, which JSON allows anywhere
+    else; otherwise one such character fails the parse of the whole answer.
+    """
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    text = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", text)
+    return re.sub(r"[\x00-\x1f]", " ", text)
 
 
 def build_mapping(
