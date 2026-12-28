@@ -7,9 +7,10 @@ Who reads what (MoMa repositories):
 - Join sources: `build_query_plan` (also the join columns), `prepare_semantic_joins` and its
   trace, `model_from_env`, `PROBABILITY_COLUMN`.
 - Ask model knowledge: `build_internal_knowledge_question`, `internal_knowledge_output_columns`,
-  `generate_internal_rows`, `assess_internal_rows`, `resolve_row_probabilities`, `model_from_env`.
-- Ask the web: `build_internal_knowledge_question`, `LEVELS`, `resolve_row_probabilities`,
-  `model_from_env`.
+  `generate_internal_rows`, `assess_internal_rows`, `normalize_columns`, `rated_rows`,
+  `resolve_row_probabilities`, `model_from_env`.
+- Ask the web: `build_internal_knowledge_question`, `LEVELS`, `normalize_columns`, `rated_rows`,
+  `resolve_row_probabilities`, `model_from_env`.
 Tables are named `<dataset>__<table>`; the fake models read the prompts as the other tests do.
 """
 import csv
@@ -22,7 +23,13 @@ from sqlglot import exp
 
 from gateway_provenance.explanation import row_probability
 from gateway_provenance.explanation.row_probability import resolve_row_probabilities
-from gateway_provenance.llm.internal_knowledge import LEVELS, assess_internal_rows, generate_internal_rows
+from gateway_provenance.llm.internal_knowledge import (
+    LEVELS,
+    assess_internal_rows,
+    generate_internal_rows,
+    normalize_columns,
+    rated_rows,
+)
 from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_question,
     internal_knowledge_output_columns,
@@ -165,14 +172,15 @@ def test_an_error_raised_by_the_event_stops_the_join_before_any_call(tmp_path):
     assert calls == []
 
 
-def test_model_from_env_posts_to_the_gateway_and_raises_its_http_errors(monkeypatch):
+def test_model_from_env_posts_to_the_gateway_cleans_the_answer_and_raises_its_http_errors(monkeypatch):
     sent = []
 
     def post(url, **kwargs):
         sent.append((url, kwargs))
         response = requests.Response()
         response.status_code = 200 if len(sent) == 1 else 503
-        response._content = json.dumps({"choices": [{"message": {"content": "an answer"}}]}).encode()
+        answer = '<think>a plan</think>\n```json\n["an\nanswer"]\n```'
+        response._content = json.dumps({"choices": [{"message": {"content": answer}}]}).encode()
         return response
 
     monkeypatch.setattr(requests, "post", post)
@@ -180,7 +188,8 @@ def test_model_from_env_posts_to_the_gateway_and_raises_its_http_errors(monkeypa
     monkeypatch.setenv("LLM_API_KEY", "key")
     call = model_from_env("openai-compatible", "some-model", context_tokens=200_000)
 
-    assert call("a prompt") == "an answer"
+    # The operators parse the answer as it comes: no reasoning block, fence or raw newline.
+    assert call("a prompt") == '["an answer"]'
     url, kwargs = sent[0]
     assert url == "http://gateway/v1/chat/completions" and kwargs["headers"]["Authorization"] == "Bearer key"
     assert kwargs["json"]["model"] == "some-model" and kwargs["json"]["messages"][-1]["content"] == "a prompt"
@@ -214,12 +223,20 @@ def test_rows_from_memory_come_with_their_prompt_and_a_rating_per_row():
         generate_internal_rows(question, "cities", ["name"], down)
 
 
+def test_a_generated_column_gets_one_type():
+    rows = [{"name": "Lyon", "big": True, "population": "1400000"},
+            {"name": "Nice", "big": "no", "population": 340000}]
+    normalize_columns(rows, ["big", "population"])
+    assert rows == [{"name": "Lyon", "big": True, "population": 1400000},
+                    {"name": "Nice", "big": False, "population": 340000}]
+
+
 @pytest.mark.parametrize("pipeline", ["llm-internal", "llm-web"])
 def test_a_rated_row_gets_its_level_probability_and_an_unrated_one_none(pipeline):
-    leaf = {"table_name": "memory__cities", "pipeline": pipeline, "parsed_output": [
-        {"row_id": "0", "values": {"name": "Lyon"},
-         "confidence_annotations": [{"type": "llm_row_confidence", "level": "high"}]},
-        {"row_id": "1", "values": {"name": "Paris"}}]}
+    rows = [("0", {"name": "Lyon"}), ("1", {"name": "Paris"})]
+    rating = {"row_assessments": [{"row_index": 1, "level": "high"}]}
+    leaf = {"table_name": "memory__cities", "pipeline": pipeline,
+            "parsed_output": rated_rows("memory__cities", rows, rating)}
 
     probability = resolve_row_probabilities([leaf])
 
