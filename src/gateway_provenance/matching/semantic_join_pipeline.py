@@ -199,13 +199,24 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
         key = (table, identity)
         if key in cache:
             return cache[key]
+        # Each join is followed away from the candidate's table only. Back into a table already
+        # reached, it would lead through a row candidates share (a lookup table) to the rows of
+        # every other candidate.
+        reached, frontier, outward = {table}, [table], set()
+        while frontier:
+            here = frontier.pop(0)
+            for _, other, _ in adjacency.get(here, []):
+                if other not in reached and other not in endpoints:
+                    reached.add(other)
+                    outward.add((here, other))
+                    frontier.append(other)
         pending, visited, evidence = [key], {key}, []
         # One row more than shown tells whether the list is partial.
         while pending and len(evidence) <= MAX_EVIDENCE:
             current, rid = pending.pop()
             row = load(current)[rid]
             for column, other, other_column in adjacency.get(current, []):
-                if other in endpoints:
+                if (current, other) not in outward:
                     continue
                 index_key = (other, other_column)
                 if index_key not in indexes:

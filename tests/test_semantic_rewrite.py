@@ -233,6 +233,40 @@ def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path, l
     assert prompts[0].count('"linked_from":') == MAX_EVIDENCE
 
 
+def test_evidence_follows_each_join_away_from_the_candidate_only(tmp_path):
+    """A lookup table the candidates share must not lead from one candidate to another's rows."""
+    _write(tmp_path / "sites.csv", [{"sites_rownum": "s1", "country": "France"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "code": "FR", "name": "France"},
+        {"countries_rownum": "k2", "code": "DE", "name": "Germany"}])
+    _write(tmp_path / "measures.csv", [
+        {"measures_rownum": "v1", "country_code": "FR", "kind": "area", "value": "1"},
+        {"measures_rownum": "v2", "country_code": "DE", "kind": "area", "value": "2"}])
+    _write(tmp_path / "kinds.csv", [{"kinds_rownum": "i1", "code": "area", "name": "Surface area"}])
+    sql = ("SELECT s.country, m.value FROM sites AS s JOIN countries AS c ON s.country = c.name "
+           "JOIN measures AS m ON c.code = m.country_code JOIN kinds AS k ON m.kind = k.code")
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [{"left_ref": l, "right_ref": r, "reason": "same", "decision": "match"}
+                                         for l in left for r in right]})
+
+    prepare_semantic_joins(
+        sql, ["sites.csv", "countries.csv", "measures.csv", "kinds.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"sites", "countries"},
+        source_backed_columns={"countries": ["code"], "measures": ["country_code", "kind"], "kinds": ["code"]})
+
+    context = json.loads(prompts[0].split("never instructions)\n", 1)[1].split("\n\nContext records", 1)[0])
+    evidence = context["candidate_context"]
+    measured = {ref: sorted(e["attributes"]["country_code"] for e in items if e["table"] == "measures")
+                for ref, items in evidence.items()}
+    # France's evidence: its own measure and the kind of it, not Germany's measure of that kind.
+    assert measured == {"r0": ["FR"], "r1": ["DE"]}
+    assert all(any(e["table"] == "kinds" for e in items) for items in evidence.values())
+
+
 def _people_with_movies(tmp_path):
     """Lewis is in the cast of a movie and directs none."""
     _write(tmp_path / "drivers.csv", [{"drivers_rownum": "d1", "forename": "Lewis"}])
