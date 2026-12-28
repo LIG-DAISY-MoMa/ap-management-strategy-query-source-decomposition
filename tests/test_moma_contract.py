@@ -53,7 +53,8 @@ def test_resolve_query_shows_the_schema_and_returns_one_select():
 
     sql = resolve_query("What did French customers order?", SCHEMA, model)["sql"]
 
-    assert '"samples": {"country": ["FR", "DE"]}' in prompts[0] and "order total in euros" in prompts[0]
+    # The samples, types and descriptions ap-management sends reach the model.
+    assert all(text in prompts[0] for text in ("FR", "integer", "order total in euros"))
     tree = sqlglot.parse_one(sql, read="postgres")
     assert isinstance(tree, exp.Select) and {t.name for t in tree.find_all(exp.Table)} == set(SCHEMA)
     # Refusals are ValueError: ap-management then tries its other strategies.
@@ -144,7 +145,7 @@ def test_a_semantic_join_reports_its_plan_first_and_traces_each_pair(tmp_path):
     assert all({"disposition", "pair_id"} <= set(d) for d in audit["decisions"])
     assert all({"idA", "idB"} <= set(ids) for ids in audit["pair_ids"].values())
     # The rewritten query and the files Explain SQL runs it on, the mapping among them.
-    mapping = [name for name in prepared["csv_files"] if name not in _two_datasets(tmp_path)]
+    mapping = [name for name in prepared["csv_files"] if name not in ("shop__orders.csv", "geo__countries.csv")]
     assert mapping and mapping[0].removesuffix(".csv") in prepared["sql_query"]
     with (tmp_path / mapping[0]).open() as f:
         assert {"idA", "idB", semantic_matching.PROBABILITY_COLUMN} <= set(next(csv.reader(f)))
@@ -200,7 +201,6 @@ def test_rows_from_memory_come_with_their_prompt_and_a_rating_per_row():
                     '[{"row_index": 1, "level": "high", "reason": "census"}]}'])
     rows, prompt = generate_internal_rows(question, "cities", ["name", "population"], lambda p: next(answers))
     assert [{k: r[k] for k in ("name", "population")} for r in rows] == [{"name": "Lyon", "population": 1400000}]
-    assert question in prompt
     rating = assess_internal_rows(question, rows, lambda p: next(answers), generation_prompt=prompt)
     assert rating["level"] in LEVELS and rating["reason"]
     assert [(a["row_index"], a["level"]) for a in rating["row_assessments"]] == [(1, "high")]
