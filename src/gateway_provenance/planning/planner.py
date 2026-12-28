@@ -398,8 +398,9 @@ def _extract_predicates(tree: exp.Select, alias_map: Dict[str, str]) -> List[Pre
 
     preds = _flatten_and_conditions(where.this)
     out: List[PredicateSpec] = []
-    # A table an outer join pads with NULL rows: a WHERE predicate on it (b.id IS NULL after
-    # a LEFT JOIN b) also sees the padded rows, so it cannot run on the table's own rows.
+    # A table an outer join pads with NULL rows: a WHERE predicate on it also sees the padded
+    # rows (b.id IS NULL after a LEFT JOIN b keeps them), so it runs on the table's own rows
+    # only if it is never true on a padded row (`_rejects_null`).
     joined, padded = [t["name"] for t in _extract_base_tables(tree)], set()
     for join in tree.args.get("joins") or []:
         side = str(join.args.get("side") or "").upper()
@@ -415,7 +416,7 @@ def _extract_predicates(tree: exp.Select, alias_map: Dict[str, str]) -> List[Pre
         tables = sorted({c.table_name for c in cols if c.table_name is not None})
 
         sql_upper = pred.sql().upper()
-        pushable = len(tables) == 1 and tables[0] not in padded
+        pushable = len(tables) == 1 and (tables[0] not in padded or _rejects_null(pred))
 
         out.append(
             PredicateSpec(
@@ -471,6 +472,26 @@ def _finalize_leaf_tasks(leaf_map: Dict[str, LeafExtractionTask]) -> List[LeafEx
             task.scan_op = "LeafScan"
         tasks.append(task)
     return tasks
+
+
+# Values that are NULL when a column in them is: a comparison of them is never true on a row
+# of NULLs.
+_NULL_PROPAGATING = (exp.Column, exp.Identifier, exp.Literal, exp.Cast, exp.DataType,
+                     exp.DataTypeParam, exp.Paren, exp.Neg, exp.Add, exp.Sub, exp.Mul, exp.Div)
+_COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike, exp.In,
+                exp.Between)
+
+
+def _rejects_null(pred: exp.Expression) -> bool:
+    """True when `pred` is never true on a row of NULLs: a comparison of columns, literals and
+    casts (b.total > 10, b.kind IN ('x', 'y')), or AND / OR of such. IS, COALESCE, CASE and
+    other functions may be true there."""
+    if isinstance(pred, exp.Paren):
+        return _rejects_null(pred.this)
+    if isinstance(pred, (exp.And, exp.Or)):
+        return _rejects_null(pred.left) and _rejects_null(pred.right)
+    return isinstance(pred, _COMPARISONS) and all(
+        isinstance(node, _NULL_PROPAGATING) for node in pred.walk() if node is not pred)
 
 
 # =========================

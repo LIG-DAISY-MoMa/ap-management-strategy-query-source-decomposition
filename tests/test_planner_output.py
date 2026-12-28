@@ -13,14 +13,17 @@ def test_planning_a_query_prints_nothing(capsys):
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("join, padded", [("LEFT", "b"), ("RIGHT", "a"), ("FULL", "ab")])
-def test_a_predicate_on_a_table_an_outer_join_pads_stays_out_of_its_leaf(join, padded):
+@pytest.mark.parametrize("join, a, b", [
+    ("LEFT", ["COALESCE(kind, 'x') = 'x'"], ["total > 10"]),
+    ("RIGHT", [], ["id IS NULL", "total > 10"]),
+    ("FULL", [], ["total > 10"]),
+])
+def test_a_table_an_outer_join_pads_keeps_only_predicates_false_on_a_null_row(join, a, b):
     """`WHERE b.id IS NULL` after `a LEFT JOIN b` keeps the rows of a without a partner: run on
-    b's rows alone, it keeps none of them."""
+    b's rows alone, it keeps none of them. `b.total > 10` is never true on a padded row, so the
+    WHERE drops those rows anyway and it can run on b alone."""
     plan = build_query_plan(
         f"SELECT a.name FROM a {join} JOIN b ON a.id = b.a_id "
-        "WHERE b.id IS NULL AND a.kind = 'x'"
+        "WHERE b.id IS NULL AND b.total > 10 AND COALESCE(a.kind, 'x') = 'x'"
     )
-    leaves = {t.table_name: t.local_predicates for t in plan.leaf_tasks}
-    assert leaves == {"a": [] if "a" in padded else ["kind = 'x'"],
-                      "b": [] if "b" in padded else ["id IS NULL"]}
+    assert {t.table_name: t.local_predicates for t in plan.leaf_tasks} == {"a": a, "b": b}
