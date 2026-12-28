@@ -6,6 +6,8 @@ used and tested without the gateway and its dependencies. The ratings become row
 ``explanation.row_probability.resolve_row_probabilities``.
 """
 import json
+import math
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway_provenance.llm.prompt_internal_knowledge import (
@@ -70,6 +72,51 @@ def parse_internal_rows(text: str, output_columns: Optional[List[str]]) -> List[
         seen.add(signature)
         unique_rows.append({**row, "id": len(unique_rows) + 1})
     return unique_rows
+
+
+BOOL_WORDS = {"true": True, "false": False, "yes": True, "no": False}
+
+# A number as written in a table: no "+", no "_", no leading zero ("007" is a code).
+_NUMBER = re.compile(r"\s*-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?\s*")
+
+
+def normalize_columns(rows: List[Dict[str, Any]], columns: List[str]) -> None:
+    """Give each of these columns one JSON type, in place.
+
+    A model can answer true for one row and "Yes" for the next. A column mixing types loads
+    as text in a reader that gives each CSV column one type, where a `= TRUE` or numeric
+    comparison then fails. Boolean-like and numeric mixes are coerced to the typed side, and
+    so is a column the model wrote all as text ("4.909", "Yes"): which run gets a typed
+    answer is chance. A column mixing unrelated kinds is left as it is, and so is a code
+    with a leading zero ("01234").
+    """
+    for c in columns:
+        present = [r[c] for r in rows if r.get(c) is not None]
+        if present and all(
+                isinstance(v, bool) or (isinstance(v, str) and v.strip().lower() in BOOL_WORDS)
+                for v in present):
+            for r in rows:
+                if isinstance(r.get(c), str):
+                    r[c] = BOOL_WORDS[r[c].strip().lower()]
+        elif present and all(_is_number(v) or _is_numeric_str(v) for v in present):
+            for r in rows:
+                if isinstance(r.get(c), str):
+                    r[c] = _to_number(r[c])
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_numeric_str(v: Any) -> bool:
+    """A finite number written as text ("4.909", "-12"), but not a code with a leading
+    zero ("01234"), a phone number ("+33612345678") or "1_000"."""
+    return isinstance(v, str) and bool(_NUMBER.fullmatch(v)) and math.isfinite(float(v))
+
+
+def _to_number(v: str) -> Any:
+    # int() for an integer: float() would round a 20-digit one.
+    return int(v) if re.fullmatch(r"\s*-?\d+\s*", v) else float(v)
 
 
 def confidence_prompt(question: str, generated_output: List[Dict[str, Any]],
