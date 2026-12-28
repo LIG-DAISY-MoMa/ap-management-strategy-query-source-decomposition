@@ -38,6 +38,7 @@ from gateway_provenance.llm.internal_knowledge import (
     extract_json_array_text as _extract_json_array_text,
     parse_confidence,
     parse_internal_rows,
+    rated_rows,
 )
 from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_prompt,
@@ -2304,7 +2305,7 @@ def _llm_internal_leaf_output(
         output_columns=columns,
         prompt_sink=generation_prompts,
     )
-    parsed_output: List[Dict[str, Any]] = []
+    rows: List[Tuple[str, Dict[str, Any]]] = []
     for index, item in enumerate(answer, start=1):
         provenance = item.get("provenance") or []
         row_id = f"{table_name}_internal_{index}"
@@ -2318,16 +2319,8 @@ def _llm_internal_leaf_output(
             # Keep the synthetic ID even when it is not a requested query column;
             # CSV materialization reads only the values in this projection.
             projected_result = {"id": result["id"], **projected_result}
-        parsed_output.append({"row_id": row_id, "values": projected_result})
-        row_assessments = confidence.get("row_assessments") or []
-        if index <= len(row_assessments):
-            parsed_output[-1]["confidence_annotations"] = [{
-                **row_assessments[index - 1],
-                "type": "llm_row_confidence",
-                "display_label": "Self-assessment",
-                "assessment_method": "llm_self_assessment",
-                "scope": {"type": "row", "table": table_name, "row_id": row_id},
-            }]
+        rows.append((row_id, projected_result))
+    parsed_output = rated_rows(table_name, rows, confidence)
     return {
         "table_name": table_name,
         "task": task,

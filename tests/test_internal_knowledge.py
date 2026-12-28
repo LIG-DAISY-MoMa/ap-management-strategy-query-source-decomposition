@@ -2,7 +2,7 @@
 import pytest
 
 from gateway_provenance.explanation.row_probability import resolve_row_probabilities
-from gateway_provenance.llm.internal_knowledge import assess_internal_rows, generate_internal_rows
+from gateway_provenance.llm.internal_knowledge import assess_internal_rows, generate_internal_rows, rated_rows
 from gateway_provenance.llm.prompt_internal_knowledge import (
     build_internal_knowledge_prompt,
     uses_plain_internal_results,
@@ -39,11 +39,17 @@ def test_rows_from_memory_are_parsed_rated_and_given_a_probability():
     rating = assess_internal_rows("How long is each circuit?", rows, model, generation_prompt=prompt)
     assert [a["level"] for a in rating["row_assessments"]] == ["high", "low"]
 
-    leaf = {"table_name": "lengths", "pipeline": "llm-internal", "parsed_output": [
-        {"row_id": f"lengths_{r['id']}", "values": r,
-         "confidence_annotations": [{"type": "llm_row_confidence", **a}]}
-        for r, a in zip(rows, rating["row_assessments"])]}
+    leaf = {"table_name": "lengths", "pipeline": "llm-internal",
+            "parsed_output": rated_rows("lengths", [(f"lengths_{r['id']}", r) for r in rows], rating)}
     assert [s["probability"] for s in resolve_row_probabilities([leaf]).values()] == [0.9, 0.3]
+
+
+def test_a_row_the_rating_skips_gets_no_probability_and_not_the_next_rating():
+    rows = [(f"r{i}", {"name": name}) for i, name in enumerate(["Rome", "Milan", "Turin"], start=1)]
+    rating = {"row_assessments": [{"row_index": 1, "level": "high"}, {"row_index": 3, "level": "low"}]}
+    leaf = {"table_name": "cities", "pipeline": "llm-internal", "parsed_output": rated_rows("cities", rows, rating)}
+    probability = resolve_row_probabilities([leaf])
+    assert [probability[("cities", f"r{i}")]["probability"] for i in (1, 2, 3)] == [0.9, None, 0.3]
 
 
 def test_an_unreadable_answer_gives_no_rows_and_no_rating():

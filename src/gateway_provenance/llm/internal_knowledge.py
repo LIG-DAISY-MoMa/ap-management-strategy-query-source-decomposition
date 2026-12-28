@@ -213,3 +213,25 @@ def assess_internal_rows(question: str, rows: List[Dict[str, Any]], model_call: 
                 "reason": "Confidence assessment unavailable: the request failed or the model "
                           "returned an invalid assessment.",
                 "row_assessments": []}
+
+
+def rated_rows(table_name: str, rows: List[Tuple[str, Dict[str, Any]]],
+               rating: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """A leaf's ``parsed_output`` for ``resolve_row_probabilities``: each ``(row_id, values)``
+    with the rating's assessment of it as an ``llm_row_confidence`` annotation, found by
+    ``row_index`` (1 for the first row). A row no assessment names gets no annotation, so no
+    probability, never the rating of another row."""
+    by_index = {a.get("row_index"): a for a in rating.get("row_assessments") or []}
+    output = []
+    for index, (row_id, values) in enumerate(rows, start=1):
+        item = {"row_id": row_id, "values": values}
+        if index in by_index:
+            item["confidence_annotations"] = [{
+                **by_index[index],
+                "type": "llm_row_confidence",
+                "display_label": "Self-assessment",
+                "assessment_method": "llm_self_assessment",
+                "scope": {"type": "row", "table": table_name, "row_id": row_id},
+            }]
+        output.append(item)
+    return output
