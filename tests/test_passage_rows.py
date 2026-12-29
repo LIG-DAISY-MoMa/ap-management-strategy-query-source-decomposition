@@ -52,6 +52,22 @@ def test_one_row_per_value_the_first_valid_item_with_its_level():
     assert '"inherited_bindings":{"name":["Kaziranga National Park"]}' in call.prompts[0]
 
 
+
+def test_an_item_with_no_value_read_is_no_row_and_the_next_item_is_taken():
+    # 2026-12-29: Ichkeul came back as {"name": "Ichkeul National Park", "area": null}.
+    blank = '{"row_id": "337#p2-1", "values": {"name": "Kaziranga National Park", "area_km2": null}, "level": "low"}'
+    call = model(f"[{blank}]")
+    assert extract_passage_rows(TASK, PASSAGES, call, BOUND) == [] and len(call.prompts) == 1
+    call = model(f'[{blank}, {{"row_id": "337#p2-2", "values": {{"area_km2": 378}}, "level": "low"}}]')
+    assert extract_passage_rows(TASK, PASSAGES, call, BOUND) == [
+        {"row_id": "337#p2-2", "values": {"area_km2": 378}, "level": "low"}]
+    for values in ({}, {"name": "Kaziranga National Park"}, {"note": "not stated"}):  # area missing
+        answer = json.dumps([{"row_id": "337#p2-1", "values": values, "level": "low"}])
+        assert extract_passage_rows(TASK, PASSAGES, model(answer), BOUND) == []
+    names_only = {"table_name": "docs__sites", "select_columns": ["name"]}  # nothing but the bound column
+    call = model('[{"row_id": "337#p2-1", "values": {"name": "Kaziranga National Park"}, "level": "high"}]')
+    assert extract_passage_rows(names_only, PASSAGES, call, BOUND)[0]["values"] == {"name": "Kaziranga National Park"}
+
 def test_a_passage_not_given_is_asked_again_and_no_passage_is_no_row():
     call = model('[{"row_id": "999#p1-1", "values": {"area_km2": 5}, "level": "high"}]',
                  '[{"row_id": "337#p2-2", "values": {"area_km2": 378}, "level": "sure"}]')

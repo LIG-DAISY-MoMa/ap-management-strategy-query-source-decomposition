@@ -12,7 +12,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from gateway_provenance.llm.internal_knowledge import LEVELS, _ask, extract_json_array_text
 from gateway_provenance.llm.parsing import parse_leaf_rows
-from gateway_provenance.llm.prompt import compact_json, leaf_constraints, leaf_projection_instruction
+from gateway_provenance.llm.prompt import (compact_json, leaf_constraints, leaf_projection_instruction,
+                                           required_leaf_columns)
 from gateway_provenance.llm.templates import RETRY_SUFFIX
 
 PASSAGE_OUTPUT_RULES = """OUTPUT RULES:
@@ -65,13 +66,16 @@ def extract_passage_rows(task: Dict[str, Any], passages: Dict[str, Any], model_c
                          ) -> List[Dict[str, Any]]:
     """The row `inherited_bindings` names, read from `passages`: ``[]`` when no passage states it,
     else one ``{"row_id": <passage key>, "values", "level"}``, the first valid item (two
-    passages stating the same fact must not make two rows). ValueError when no answer, after
-    `tries`, is a JSON array with a valid item from a passage given."""
+    passages stating the same fact must not make two rows). An item in which every asked
+    column, the bound ones aside, is null or missing states nothing: it is no row, as ``[]``.
+    ValueError when no answer, after `tries`, is a JSON array with a valid item from a passage
+    given."""
     prompt = build_passage_leaf_prompt(task, passages, inherited_bindings)
-    return _ask(model_call, prompt, lambda text: _first_row(text, passages), RETRY_SUFFIX, tries)
+    read = [c for c in required_leaf_columns(task) if c not in (inherited_bindings or {})]
+    return _ask(model_call, prompt, lambda text: _first_row(text, passages, read), RETRY_SUFFIX, tries)
 
 
-def _first_row(text: str, passages: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _first_row(text: str, passages: Dict[str, Any], read: List[str]) -> List[Dict[str, Any]]:
     array_text, error = extract_json_array_text(text)
     if array_text is None:
         raise ValueError(f"Invalid JSON: {error}")
@@ -86,8 +90,14 @@ def _first_row(text: str, passages: Dict[str, Any]) -> List[Dict[str, Any]]:
             if isinstance(item.get("row_id"), str):  # her parser refuses the others
                 levels.setdefault(item["row_id"], level)
     _, error, valid = parse_leaf_rows(json.dumps(items), None, None)
+    blank = False
     for item in valid or []:
         if item["row_id"] in passages:
+            if read and all(item["values"].get(c) is None for c in read):
+                blank = True  # a passage named, nothing read off it
+                continue
             level = str(levels.get(item["row_id"]) or "").strip().lower()
             return [{**item, "level": level if level in LEVELS else None}]
+    if blank:
+        return []
     raise ValueError(error or "No item names a passage given in PASSAGES")
