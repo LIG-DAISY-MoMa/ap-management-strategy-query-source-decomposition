@@ -70,6 +70,17 @@ def test_the_prompt_says_to_read_the_asked_row_from_the_passages_only():
     prompt = build_passage_leaf_prompt(TASK, PASSAGES, BOUND)
     assert 'REQUIRED_COLUMNS:\n["name","area_km2"]' in prompt and "never from your own knowledge" in prompt
     assert "Copy values exactly" not in prompt  # her rule for rows that exist
+    assert "DESCRIPTION" not in prompt  # none given, none shown
+
+
+def test_the_prompt_shows_what_the_table_and_each_column_hold_when_given():
+    # 2026-12-29: a column `area` alone was read as a region ("County Antrim, Northern Ireland").
+    task = {**TASK, "description": "One row per site, with its area",
+            "column_descriptions": {"area_km2": "the site's total area in km²"}}
+    prompt = build_passage_leaf_prompt(task, PASSAGES, BOUND)
+    assert "TABLE_DESCRIPTION:\nOne row per site, with its area\n" in prompt
+    assert '{"area_km2":"the site\'s total area in km²"}' in prompt
+    assert prompt.index("COLUMN_DESCRIPTIONS") < prompt.index("REQUIRED_COLUMNS")
 
 
 def test_passages_cut_words_with_an_overlap_and_keep_line_breaks():

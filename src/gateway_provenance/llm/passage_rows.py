@@ -30,13 +30,21 @@ PASSAGE_OUTPUT_RULES = """OUTPUT RULES:
 def build_passage_leaf_prompt(task: Dict[str, Any], passages: Dict[str, Any],
                               inherited_bindings: Optional[Dict[str, Any]] = None) -> str:
     """The prompt for the row of `task`'s table that `inherited_bindings` names, read from
-    `passages` (passage key -> passage)."""
+    `passages` (passage key -> passage). The task's optional ``description`` (what one row is)
+    and ``column_descriptions`` ({column: what it holds}) are shown when given: a column name
+    alone can mean two things ("area": a size or a region), and a passage gives both."""
+    described = ""
+    if task.get("description"):
+        described += f"TABLE_DESCRIPTION:\n{task['description']}\n\n"
+    if task.get("column_descriptions"):
+        described += ("COLUMN_DESCRIPTIONS (a value is what its column's description says, never another "
+                      f"fact a passage gives under the same word):\n{compact_json(task['column_descriptions'])}\n\n")
     return f"""You are a JSON extraction engine reading passages of documents.
 
 TARGET_TABLE:
 {task["table_name"]}
 
-{leaf_projection_instruction(task)}
+{described}{leaf_projection_instruction(task)}
 
 CONSTRAINTS:
 {compact_json(leaf_constraints(task, inherited_bindings))}
