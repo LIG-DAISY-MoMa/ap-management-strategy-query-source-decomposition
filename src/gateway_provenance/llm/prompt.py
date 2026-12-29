@@ -94,15 +94,15 @@ CONTEXT_DATA:
 {compact_json(ctx)}"""
 
 
-def build_iterative_join_leaf_prompt(
+def leaf_constraints(
     task: Dict[str, Any],
-    ctx: Dict[str, Any],
     inherited_bindings: Dict[str, Any] | None = None,
     source_row_ids: list[str] | None = None,
     source_rows: list[Dict[str, Any]] | None = None,
-) -> str:
-    """Select target-table candidates using constraints"""
-    constraints = {
+) -> Dict[str, Any]:
+    """The CONSTRAINTS block of an iterative join step: the leaf's own predicates and the
+    values the earlier steps bound."""
+    return {
         "local_predicates": [
             str(predicate).strip()
             for predicate in task.get("local_predicates") or []
@@ -112,6 +112,17 @@ def build_iterative_join_leaf_prompt(
         "source_row_ids": source_row_ids or [],
         "source_rows": source_rows or [],
     }
+
+
+def build_iterative_join_leaf_prompt(
+    task: Dict[str, Any],
+    ctx: Dict[str, Any],
+    inherited_bindings: Dict[str, Any] | None = None,
+    source_row_ids: list[str] | None = None,
+    source_rows: list[Dict[str, Any]] | None = None,
+) -> str:
+    """Select target-table candidates using constraints"""
+    constraints = leaf_constraints(task, inherited_bindings, source_row_ids, source_rows)
 
     return f"""You are a JSON extraction engine for one iterative join step.
 

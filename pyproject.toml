@@ -27,6 +27,8 @@ rag = [
     "accelerate",
     "peft",
 ]
+# scripts/data/prepare_document_chunks.py: reading PDF documents into passages.
+documents = ["pypdf"]
 # api/: the demo gateway (it also imports retrieval/).
 api = [
     "ap-management-strategy-query-source-decomposition[rag]",

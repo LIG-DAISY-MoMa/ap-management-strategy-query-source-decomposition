@@ -11,6 +11,9 @@ Who reads what (MoMa repositories):
   `resolve_row_probabilities`, `model_from_env`.
 - Ask the web: `build_internal_knowledge_question`, `LEVELS`, `normalize_columns`, `rated_rows`,
   `resolve_row_probabilities`, `model_from_env`.
+- Ask the documents: `build_join_step_retrieval_query`, `extract_passage_rows`, `normalize_columns`,
+  `rated_rows`, `resolve_row_probabilities`, `model_from_env`; scripts/data/prepare_document_chunks.py
+  writes its index's passages.
 Tables are named `<dataset>__<table>`; the fake models read the prompts as the other tests do.
 """
 import csv
@@ -245,3 +248,17 @@ def test_a_rated_row_gets_its_level_probability_and_an_unrated_one_none(pipeline
     # The column Explain SQL reads the probability from, in the mapping files and the rows.
     assert row_probability.PROBABILITY_COLUMN == semantic_matching.PROBABILITY_COLUMN == "__probability"
     assert set(LEVELS) == {"low", "medium", "high"}
+
+
+def test_a_documents_row_has_its_search_text_and_comes_back_with_its_passage_and_level():
+    from gateway_provenance.llm.passage_rows import extract_passage_rows
+    from gateway_provenance.pipelines.iterative_join_pipeline import build_join_step_retrieval_query
+
+    task = {"table_name": "docs__site_facts", "select_columns": ["name", "area_km2"]}
+    bound = {"name": ["Kaziranga National Park"]}
+    assert build_join_step_retrieval_query(task, bound, [], [], "") == (
+        "Table: docs__site_facts. Columns: name, area_km2. Filters: name is Kaziranga National Park")
+    rows = extract_passage_rows(task, {"337#p2-1": {"text": "Area 1,090 km2"}},
+                                lambda prompt: '[{"row_id": "337#p2-1", "values": {"area_km2": 1090}, "level": "high"}]',
+                                bound)
+    assert rows == [{"row_id": "337#p2-1", "values": {"area_km2": 1090}, "level": "high"}]

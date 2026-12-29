@@ -292,6 +292,11 @@ def _build_join_step_retrieval_query(
     return ". ".join(part for part in parts if part)
 
 
+# Public name: the search text for one table and its bound values, for a caller that
+# searches an index outside this pipeline (a passage index, say).
+build_join_step_retrieval_query = _build_join_step_retrieval_query
+
+
 def _clean_retrieval_query(query: str) -> str:
     return (
         str(query or "").strip()
