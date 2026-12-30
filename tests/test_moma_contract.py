@@ -138,6 +138,19 @@ def _join(tmp_path, model, event):
         candidates=lambda a, b, left, right: {row["id"]: [r["id"] for r in right] for row in left})
 
 
+def test_the_rewritten_query_stays_postgresql(tmp_path):
+    """Explain SQL runs the query in PostgreSQL. Seen on MoMa: a query with an exact join
+    and STRING_AGG(... ORDER BY ...) came back with GROUP_CONCAT, which PostgreSQL lacks."""
+    _write(tmp_path / "f1__results.csv", [{"race": "1", "f1__results_rownum": "f1__results_1"}])
+    _write(tmp_path / "f1__races.csv", [{"id": "1", "name": "Monaco", "f1__races_rownum": "f1__races_1"}])
+    sql = ("SELECT COUNT(*) AS wins, STRING_AGG(ra.name, ', ' ORDER BY ra.name) AS races "
+           "FROM f1__results AS r JOIN f1__races AS ra ON r.race = ra.id")
+    prepared = prepare_semantic_joins(
+        sql, ["f1__results.csv", "f1__races.csv"], str(tmp_path), None,
+        match_edge=lambda a, b: a.split("__")[0] != b.split("__")[0])
+    assert "STRING_AGG(ra.name, ', ' ORDER BY ra.name)" in prepared["sql_query"]
+
+
 def test_a_semantic_join_reports_its_plan_first_and_traces_each_pair(tmp_path):
     calls, events = [], []
     prepared = _join(tmp_path, _matcher(calls), lambda kind, payload: events.append((len(calls), payload)))

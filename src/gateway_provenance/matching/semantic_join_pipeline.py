@@ -1,4 +1,7 @@
-"""CSV semantic bridges and conservative AST-based SQL rewriting for generated joins."""
+"""CSV semantic bridges and conservative AST-based SQL rewriting for generated joins.
+
+SQL is read and written as PostgreSQL, the dialect the rewritten query runs in (ProvSQL):
+sqlglot's default dialect writes STRING_AGG as GROUP_CONCAT, which PostgreSQL lacks."""
 from __future__ import annotations
 
 import csv
@@ -43,7 +46,7 @@ def _side_name(side):
     side = side.copy()
     for column in side.find_all(exp.Column):
         column.set("table", None)
-    return side.sql()
+    return side.sql(dialect="postgres")
 
 
 def _prefer_columns(equalities):
@@ -67,7 +70,7 @@ def _supported_join(join):
 
 # Pair-level validation is reused for each edge of a multi-table join chain.
 def inspect_semantic_join(sql: str):
-    statements = sqlglot.parse(sql)
+    statements = sqlglot.parse(sql, read="postgres")
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         raise ValueError("Semantic matching supports one SELECT with two tables and one inner join.")
     tree = statements[0]
@@ -173,7 +176,7 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
         if not join.args.get("side") and (join.args.get("kind") or "").upper() in ("", "INNER"):
             necessary.setdefault(ta, []).append((a.name, tb, b.name))
             necessary.setdefault(tb, []).append((b.name, ta, a.name))
-        relationships.append(equality.sql())
+        relationships.append(equality.sql(dialect="postgres"))
 
     def load(table):
         if table not in records:
@@ -273,10 +276,10 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                     candidates[ref] = evidence
         if not candidates:
             return {}
-        return {"target_predicate": next(e.sql() for _, e, l, r, _ in edges
+        return {"target_predicate": next(e.sql(dialect="postgres") for _, e, l, r, _ in edges
                     if l.name == target_left.name and r.name == target_right.name),
                 "source_relationships": relationships,
-                "query_filters": tree.args["where"].sql() if tree.args.get("where") else None,
+                "query_filters": tree.args["where"].sql(dialect="postgres") if tree.args.get("where") else None,
                 "candidate_context": candidates}
 
     def filter_candidates(left_rows, right_rows):
@@ -431,7 +434,7 @@ def join_match_definition(left, right, equality, schema_info=None):
             raise ValueError("Relationship description needs kind association or identity")
         descriptions.append((spec["kind"], description.strip()))
     if len(set(descriptions)) > 1:
-        raise ValueError("Conflicting schema relationship descriptions for " + equality.sql())
+        raise ValueError("Conflicting schema relationship descriptions for " + equality.sql(dialect="postgres"))
     if not descriptions and schema_info:
         # Left table's side first.
         sides = sorted(columns, key=lambda side: _side_owner(side) != left.alias_or_name)
@@ -446,7 +449,7 @@ def join_match_definition(left, right, equality, schema_info=None):
     else:
         question = (
             f"Determine which {right.name} record each {left.name} record refers to through "
-            f"{equality.sql()}. Infer and name the specific factual relationship from the table "
+            f"{equality.sql(dialect="postgres")}. Infer and name the specific factual relationship from the table "
             "and attribute meanings before assessing it. Use year/date/location when relevant."
         )
     return (
@@ -507,7 +510,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         trace = {"status": "skipped", "reason": "Both join columns preserve identifiers from the same source dataset; using the original ID join.",
                  "original_sql": sql_query, "rewritten_sql": sql_query, "calls": [],
                  "left_table": left.name, "right_table": right.name,
-                 "join_predicate": replaced.sql()}
+                 "join_predicate": replaced.sql(dialect="postgres")}
         if event:
             event("matching_skipped", {"semantic_matching": trace})
         return {"sql_query": sql_query, "csv_files": list(csv_files), "trace": trace, "mapping_columns": []}
@@ -548,7 +551,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
     trace = {"status": "running", "original_sql": sql_query, "calls": [],
              "left_fields": descriptive_fields(headers[left.name], (schema_info or {}).get(left.name)),
              "right_fields": descriptive_fields(headers[right.name], (schema_info or {}).get(right.name)),
-             "replaced_predicate": replaced.sql(), "mapping_file": mapping_table + ".csv", "mapping_table": mapping_table,
+             "replaced_predicate": replaced.sql(dialect="postgres"), "mapping_file": mapping_table + ".csv", "mapping_table": mapping_table,
              "rownum_column": rownum_column, "left_table": left.name, "right_table": right.name}
     def send(kind):
         if event:
@@ -656,7 +659,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                                     expression=exp.column("idA", table=mapping_table, quoted=True)),
                           **({"side": "LEFT"} if _is_left_join(join) else {"kind": "INNER"}))
         tree.set("joins", [bridge, join])
-        trace.update(status="complete", rewritten_sql=tree.sql(), audit=audit,
+        trace.update(status="complete", rewritten_sql=tree.sql(dialect="postgres"), audit=audit,
                      mapping_csv=target.read_text(), mapping_rows=mapping_rows, accepted_count=audit["accepted_count"])
         (run / "rewrite.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
         send("matching_done")
@@ -712,7 +715,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
         return ((llm_tables is None or a in llm_tables or b in llm_tables)
                 and (match_edge is None or match_edge(a, b)))
 
-    statements = sqlglot.parse(sql_query)
+    statements = sqlglot.parse(sql_query, read="postgres")
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         raise ValueError("Semantic rewriting requires one SELECT.")
     tree = statements[0]
@@ -779,7 +782,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             raise ValueError("A join predicate references a table that is not yet available.")
         pair = exp.Select(expressions=[exp.Star()]).from_(left.copy())
         pair.set("joins", [join.copy()])
-        inspect_semantic_join(pair.sql())
+        inspect_semantic_join(pair.sql(dialect="postgres"))
         # Residual predicates referring to other earlier tables are preserved in
         # the full query, but not passed to the isolated pair matcher.
         pair.args["joins"][0].set("on", equality.copy())
@@ -807,7 +810,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     def aggregate(status="running", current=None):
         items = [*traces, current] if current is not None else traces
         completed = len(traces) + int(current is not None and current["status"] in ("complete", "skipped"))
-        snapshot = {"status": status, "original_sql": sql_query, "rewritten_sql": tree.sql(),
+        snapshot = {"status": status, "original_sql": sql_query, "rewritten_sql": tree.sql(dialect="postgres"),
                 "joins": items, "calls": [call for trace in items for call in trace.get("calls", [])],
                 "accepted_count": sum(trace.get("accepted_count", 0) for trace in items),
                 "mapping_files": list(mapping_columns) if published else [],
@@ -856,7 +859,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                         forwarded = "matching_progress" if kind in ("matching_done", "matching_skipped") else kind
                         event(forwarded, {"semantic_matching": snapshot})
 
-                prepared = _prepare_semantic_pair(pair.sql(), files, bucket_dir, model_call,
+                prepared = _prepare_semantic_pair(pair.sql(dialect="postgres"), files, bucket_dir, model_call,
                     delimiter=delimiter, event=relay, source_backed_columns=source_backed_columns,
                     max_output_tokens=max_output_tokens, source_context=source_context,
                     matching_context=contexts.get(id(join)), context_tokens=context_tokens,
@@ -870,7 +873,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                 if trace["status"] == "skipped":
                     rewritten_joins.append(join)
                     continue
-                pair_tree = sqlglot.parse_one(prepared["sql_query"])
+                pair_tree = sqlglot.parse_one(prepared["sql_query"], read="postgres")
                 bridge, mapped_join = pair_tree.args["joins"]
                 equality.replace(mapped_join.args["on"].copy())
                 rewritten_joins.extend([bridge, join])
@@ -887,7 +890,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     trace = aggregate("complete" if mapping_columns else "skipped")
     if event:
         event("matching_done" if mapping_columns else "matching_skipped", {"semantic_matching": trace})
-    return {"sql_query": tree.sql(), "csv_files": files, "trace": trace,
+    return {"sql_query": tree.sql(dialect="postgres"), "csv_files": files, "trace": trace,
             "mapping_columns": [], "mapping_columns_by_file": mapping_columns}
 
 
