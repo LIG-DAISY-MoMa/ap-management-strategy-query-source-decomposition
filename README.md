@@ -27,6 +27,10 @@ checks the core wheel without extras and attaches it to a GitHub release. The tw
 fine-tuned adapters under `models/` (`*.gguf`, Git LFS, used only by the demo's
 docker-compose) are not stored here: get them from the upstream repository.
 
+To work on it, open the folder in VS Code and **Reopen in Container** (`.devcontainer/`,
+Python 3.12 as in CI): the core is installed in editable mode; `python -m pytest -q tests` runs
+the tests, as the Library workflow does. Each change gets a row in `CHANGES_FROM_UPSTREAM.md`.
+
 The rest of this file is the original demo documentation.
 
 ---
