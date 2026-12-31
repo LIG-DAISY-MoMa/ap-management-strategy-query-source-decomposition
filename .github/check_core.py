@@ -18,8 +18,8 @@ for name in CORE:
 for heavy in ["torch", "faiss", "transformers", "sentence_transformers", "FlagEmbedding", "fastapi"]:
     assert importlib.util.find_spec(heavy) is None, f"{heavy} is installed without an extra"
 
-from gateway_provenance.planning.nl_to_sql import resolve_query
-from gateway_provenance.planning.planner import build_query_plan
+from gateway_provenance.planning.nl_to_sql import resolve_query  # noqa: E402 (only after the check above)
+from gateway_provenance.planning.planner import build_query_plan  # noqa: E402
 
 schema = {
     "f1__circuits": {"columns": ["circuitId", "name", "country"]},

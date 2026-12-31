@@ -1,0 +1,14 @@
+# The lint rules of every LIG-DAISY-MoMa Python repository: the same file in each.
+# CI checks lint only: `ruff check` with ruff 0.17.8, which reads the Python version from
+# pyproject.toml's requires-python. No repository-wide format pass, which would rewrite nearly
+# every line: the devcontainers and pre-commit format only the files you save or commit.
+# Here only: Alessandra's package and scripts are left as she wrote them (our few scripts go
+# unlinted with hers), so that our diff to her repository holds only the changes listed in
+# CHANGES_FROM_UPSTREAM.md.
+extend-exclude = ["src/gateway_provenance", "scripts"]
+
+[lint]
+# pyflakes (unused imports and variables, undefined names), pycodestyle's errors, import order
+select = ["E4", "E7", "E9", "F", "I"]
+# Lambdas assigned to a name and one-letter names like `l` are used on purpose.
+ignore = ["E731", "E741"]
