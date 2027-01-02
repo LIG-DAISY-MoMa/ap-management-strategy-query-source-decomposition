@@ -54,7 +54,7 @@ def build_sparse_block_mapping(
     max_output_tokens=None, cardinality="one_to_one", matching_mode=None,
     block_rows=None, model_info=None, progress=None, request_started=None,
     matching_context=None, candidate_filter=None, unassessed="fail", candidates=None,
-    tie_break=False,
+    tie_break=False, upcoming=None,
 ):
     """Audit returned row-block decisions; publish only explicit matches.
 
@@ -66,6 +66,9 @@ def build_sparse_block_mapping(
     all-pairs blocks: each block holds up to block_rows left rows with the union of their
     candidates. A left row without candidates is not assessed and is listed in the audit's
     `no_candidate`.
+
+    upcoming(prompts), when given, is told every planned prompt before the first model_call, in
+    order: the caller may start them at once. Splits and retries are not in it.
     """
     limits = resolve_matching_limits(context_tokens, max_output_tokens)
     context_tokens, max_output_tokens = limits["context_tokens"], limits["max_output_tokens"]
@@ -156,6 +159,8 @@ def build_sparse_block_mapping(
 
     try:
         report()
+        if upcoming and model_call:
+            upcoming([prompt_for(block) for block in blocks])
         for index, block in enumerate(blocks):
             lrows, rrows = block
             prompt = prompt_for(block)

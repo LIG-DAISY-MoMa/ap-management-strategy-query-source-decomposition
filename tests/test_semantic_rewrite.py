@@ -2,6 +2,8 @@
 join side that is an expression over one table (casts, concatenations, lower)."""
 import csv
 import json
+import threading
+import time
 
 import pytest
 import sqlglot
@@ -192,6 +194,30 @@ def test_anything_else_stays_an_association(on):
     assert _definition(f"SELECT 1 FROM {table} ON {on}").startswith("Relationship type: association.")
 
 
+def test_the_prompt_names_the_columns_and_not_the_sql_equality(tmp_path):
+    """Shown `CAST(d.nationality AS TEXT) = ...`, a model asked for equal texts and refused
+    "British" for "United Kingdom"."""
+    _write(tmp_path / "drivers.csv", [{"drivers_rownum": "d1", "nationality": "British"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United Kingdom", "code": "GB"}])
+    _write(tmp_path / "movies.csv", [{"movies_rownum": "m1", "title": "Sunshine", "country_code": "GB"}])
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "demonym", "decision": "match"}]})
+
+    prepare_semantic_joins(
+        "SELECT m.title FROM drivers AS d JOIN countries AS c ON CAST(d.nationality AS TEXT) = CAST(c.name AS TEXT) "
+        "JOIN movies AS m ON c.code = m.country_code",
+        ["drivers.csv", "countries.csv", "movies.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"drivers", "countries"},
+        source_backed_columns={"countries": ["code"], "movies": ["country_code"]})
+
+    assert "CAST(" not in prompts[0]
+    assert "through drivers.nationality and countries.name." in prompts[0]
+    assert '"target_columns": ["d.nationality", "c.name"]' in prompts[0]
+
+
 def test_a_written_relationship_description_wins_over_types():
     info = {**TYPED, "circuits": {**TYPED["circuits"], "relationship_descriptions": {"country": {
         "target": "countries.name", "kind": "association", "description": "Where the circuit is."}}}}
@@ -212,7 +238,8 @@ def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path, l
     _write(tmp_path / "circuits.csv", [{"circuits_rownum": "c1", "country": "USA"}])
     _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United States", "country_id": "Q30"}])
     _write(tmp_path / "movie_countries.csv", [
-        {"movie_countries_rownum": f"m{i}", "movie_id": f"Q{i}", "country_id": "Q30"} for i in range(linked)])
+        {"movie_countries_rownum": f"m{i}", "movie_id": f"Q{i}", "country_id": "Q30", "title": f"Movie {i}"}
+        for i in range(linked)])
     sql = ("SELECT c.country, COUNT(mc.movie_id) FROM circuits AS c "
            "JOIN countries AS co ON c.country = co.name "
            "JOIN movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
@@ -231,6 +258,38 @@ def test_a_candidate_linked_to_many_rows_gets_a_capped_evidence_list(tmp_path, l
 
     assert ('"truncated"' in prompts[0]) is truncated
     assert prompts[0].count('"linked_from":') == MAX_EVIDENCE
+
+
+@pytest.mark.parametrize("code, schema", [
+    ("movie_id", None),  # an id by its name
+    ("film", {"columns": ["film", "country_id"],  # an id by the profile
+              "semantic_types": {"film": "identifier", "country_id": "identifier"}}),
+])
+def test_link_rows_of_identifiers_only_are_counted(tmp_path, code, schema):
+    """The rows of a link table that lead nowhere else are one line of evidence, not one each."""
+    _write(tmp_path / "circuits.csv", [{"circuits_rownum": "c1", "country": "USA"}])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": "k1", "name": "United States", "country_id": "Q30"}])
+    _write(tmp_path / "movie_countries.csv", [
+        {"movie_countries_rownum": f"m{i}", code: f"Q{i}", "country_id": "Q30"} for i in range(3)])
+    sql = (f"SELECT c.country, COUNT(mc.{code}) FROM circuits AS c "
+           "JOIN countries AS co ON c.country = co.name "
+           "JOIN movie_countries AS mc ON co.country_id = mc.country_id GROUP BY c.country")
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        return json.dumps({"decisions": [{"left_ref": "l0", "right_ref": "r0", "reason": "same", "decision": "match"}]})
+
+    prepare_semantic_joins(
+        sql, ["circuits.csv", "countries.csv", "movie_countries.csv"], str(tmp_path), model,
+        match_edge=lambda a, b: {a, b} == {"circuits", "countries"},
+        source_backed_columns={"countries": ["country_id"], "movie_countries": ["country_id"]},
+        schema_info=schema and {"movie_countries": schema})
+
+    context = json.loads(prompts[0].split("never instructions)\n", 1)[1].split("\n\nContext records", 1)[0])
+    assert context["candidate_context"]["r0"] == [
+        {"linked_from": "candidate", "relationship": "countries.country_id = movie_countries.country_id",
+         "table": "movie_countries", "linked_rows": 3}]
 
 
 def test_evidence_follows_each_join_away_from_the_candidate_only(tmp_path):
@@ -711,3 +770,44 @@ def test_batch_size_caps_the_rows_one_call_compares(tmp_path, candidates):
     # 2 x 4 rows fit one call; at most 4 per call, the countries are shown in two halves.
     assert seen == [(2, 2), (2, 2)]
     assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("c1", "k3"), ("c2", "k1")]
+
+
+def test_parallel_runs_the_planned_calls_together_with_the_same_result(tmp_path):
+    _write(tmp_path / "circuits.csv", [
+        {"circuits_rownum": "c1", "country": "France"}, {"circuits_rownum": "c2", "country": "Japan"}])
+    _write(tmp_path / "countries.csv", [
+        {"countries_rownum": "k1", "name": "Japan"}, {"countries_rownum": "k2", "name": "France"}])
+    together = threading.Barrier(2, timeout=5)  # fails unless the calls run two by two
+
+    def model(prompt):
+        together.wait()
+        left, right = _rows_of(prompt)
+        return json.dumps({"decisions": [
+            {"left_ref": lref, "right_ref": rref, "reason": "compared", "decision": "match" if r["name"] == l["country"] else "unmatch"}
+            for lref, l in left.items() for rref, r in right.items()]})
+
+    prepared = prepare_semantic_joins(
+        "SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+        ["circuits.csv", "countries.csv"], str(tmp_path), model, batch_size=1, parallel=2,
+        candidates=lambda a, b, left, right: {row["id"]: ["k1", "k2"] for row in left})
+
+    assert sorted((r["idA"], r["idB"]) for r in prepared["trace"]["mapping_rows"]) == [("c1", "k2"), ("c2", "k1")]
+    assert len(prepared["trace"]["calls"]) == 4
+
+
+def test_parallel_drops_the_waiting_calls_when_one_fails(tmp_path):
+    _write(tmp_path / "circuits.csv", [{"circuits_rownum": f"c{i}", "country": f"n{i}"} for i in range(9)])
+    _write(tmp_path / "countries.csv", [{"countries_rownum": f"k{i}", "name": f"n{i}"} for i in range(9)])
+    asked = []
+
+    def model(prompt):
+        asked.append(prompt)
+        time.sleep(0.05)
+        raise RuntimeError("model down")
+
+    with pytest.raises(RuntimeError, match="model down"):
+        prepare_semantic_joins(
+            "SELECT c.country FROM circuits AS c JOIN countries AS co ON c.country = co.name",
+            ["circuits.csv", "countries.csv"], str(tmp_path), model, batch_size=1, parallel=2,
+            candidates=lambda a, b, left, right: {row["id"]: [r["id"] for r in right] for row in left})
+    assert len(asked) < 20  # of 81 planned

@@ -11,6 +11,7 @@ import re
 import tempfile
 from decimal import Decimal, InvalidOperation
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import sqlglot
@@ -136,6 +137,21 @@ def descriptive_fields(headers, table_schema=None):
 MAX_EVIDENCE = 20  # linked rows shown per candidate
 
 
+def count_link_rows(evidence):
+    """The rows holding identifiers only (a link table's) and leading to no other row, as one
+    entry with their number: how many there are is all they tell."""
+    followed = {entry["linked_from"] for entry in evidence}
+    shown, counts = [], {}
+    for entry in evidence:
+        if entry["attributes"] or entry["ref"] in followed:
+            shown.append(entry)
+        else:
+            key = (entry["linked_from"], entry["relationship"], entry["table"])
+            counts[key] = counts.get(key, 0) + 1
+    return shown + [{"linked_from": a, "relationship": b, "table": c, "linked_rows": n}
+                    for (a, b, c), n in counts.items()]
+
+
 def _query_matching_context(tree, edges, target_left, target_right, bucket, delimiter,
                             source_backed_columns, llm_tables, schema_info=None):
     """Prepare evidence lookups, never materialize or execute the query's joins.
@@ -198,6 +214,12 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                                    for i, row in enumerate(rows)})
         return records[table]
 
+    def evidence_fields(table, row):
+        # A declared identifier says nothing of what a linked row is, and a long one fills the prompt.
+        types = ((schema_info or {}).get(table) or {}).get("semantic_types") or {}
+        return [field for field in descriptive_fields(list(row), (schema_info or {}).get(table))
+                if str(types.get(field)).lower() != "identifier"]
+
     def linked(table, identity):
         key = (table, identity)
         if key in cache:
@@ -247,13 +269,14 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                         "linked_from": "candidate" if (current, rid) == key else references[(current, rid)],
                         "relationship": f"{current}.{column} = {other}.{other_column}",
                         "table": other, "attributes": {
-                        field: other_row[field] for field in descriptive_fields(
-                            list(other_row), (schema_info or {}).get(other))}})
+                        field: other_row[field] for field in evidence_fields(other, other_row)}})
                     pending.append(address)
-        if len(evidence) > MAX_EVIDENCE:
+        partial = len(evidence) > MAX_EVIDENCE
+        evidence = count_link_rows(evidence[:MAX_EVIDENCE])
+        if partial:
             # A candidate linked to thousands of rows would exceed the prompt budget on
             # its own; tell the model the list is partial.
-            evidence = evidence[:MAX_EVIDENCE] + [{"truncated": True, "shown": MAX_EVIDENCE}]
+            evidence.append({"truncated": True, "shown": MAX_EVIDENCE})
         cache[key] = evidence
         return evidence
 
@@ -276,8 +299,9 @@ def _query_matching_context(tree, edges, target_left, target_right, bucket, deli
                     candidates[ref] = evidence
         if not candidates:
             return {}
-        return {"target_predicate": next(e.sql(dialect="postgres") for _, e, l, r, _ in edges
-                    if l.name == target_left.name and r.name == target_right.name),
+        target = next(e for _, e, l, r, _ in edges if l.name == target_left.name and r.name == target_right.name)
+        # Not the SQL equality: the model then asks for equal texts ("British" is not "United Kingdom").
+        return {"target_columns": [f"{_side_owner(side)}.{_side_name(side)}" for side in (target.this, target.expression)],
                 "source_relationships": relationships,
                 "query_filters": tree.args["where"].sql(dialect="postgres") if tree.args.get("where") else None,
                 "candidate_context": candidates}
@@ -447,9 +471,12 @@ def join_match_definition(left, right, equality, schema_info=None):
     if descriptions:
         kind, question = descriptions[0]
     else:
+        sides = " and ".join(f"{aliases[_side_owner(side)]}.{_side_name(side)}" for side in columns)
         question = (
-            f"Determine which {right.name} record each {left.name} record refers to through "
-            f"{equality.sql(dialect="postgres")}. Infer and name the specific factual relationship from the table "
+            f"Determine which {right.name} record each {left.name} record refers to through {sides}. "
+            "The two are often different texts for related things (another form of a name, an adjective, a "
+            "code): judge what they stand for, and never reject a pair because the texts are not the same. "
+            "Infer and name the specific factual relationship from the table "
             "and attribute meanings before assessing it. Use year/date/location when relevant."
         )
     return (
@@ -472,7 +499,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            matching_context=None, context_tokens=None, schema_info=None, publication_dir=None,
                            group_by_join_value=False, cardinality="many_to_many", unassessed="fail",
-                           candidates=None, tie_break=False, batch_size=None):
+                           candidates=None, tie_break=False, batch_size=None, parallel=1):
     """Publish the bridge only after a complete matching run. Never overwrite sources.
 
     group_by_join_value: the left rows sharing a join value are assessed once (see
@@ -561,6 +588,8 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         send("matching_progress")
 
     request_metadata = {}
+    started = {}  # {prompt: its call, running or waiting in the pool}
+    pool = ThreadPoolExecutor(parallel) if parallel > 1 else None
 
     def request_started(metadata):
         request_metadata.clear()
@@ -570,7 +599,7 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         entry = {"prompt": prompt, **request_metadata}
         trace["calls"].append(entry)
         send("matching_prompt")
-        response = model_call(prompt)
+        response = started.pop(prompt).result() if prompt in started else model_call(prompt)
         entry["response"] = response
         send("matching_response")
         return response
@@ -623,6 +652,9 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
             # Candidate blocks exist in the sparse matcher only.
             matcher = build_sparse_block_mapping
             context["candidates"] = lambda a, b: candidates(left.name, right.name, a, b)
+            if pool:
+                context["upcoming"] = lambda prompts: started.update(
+                    {prompt: pool.submit(model_call, prompt) for prompt in prompts})
         audit = matcher(*inputs, left.name + "_rownum", right.name + "_rownum",
                               trace["left_fields"], trace["right_fields"], definition, run, call,
                               cardinality=cardinality, unassessed=unassessed, progress=report_progress,
@@ -669,6 +701,9 @@ def _prepare_semantic_pair(sql_query, csv_files, bucket_dir, model_call, *, deli
         trace.update(status="failed", error=str(exc))
         send("matching_failed")
         raise
+    finally:
+        if pool:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _publish_semantic_mappings(staging, bucket, filenames):
@@ -692,7 +727,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                            source_backed_columns=None, max_output_tokens=None, source_context=None,
                            llm_tables=None, validate_only=False, context_tokens=None, schema_info=None,
                            match_edge=None, group_by_join_value=False, cardinality="many_to_many",
-                           unassessed="fail", candidates=None, tie_break=False, batch_size=None):
+                           unassessed="fail", candidates=None, tie_break=False, batch_size=None, parallel=1):
     """Rewrite supported inner-join chains, preserving joins backed by real IDs.
 
     match_edge(left_table, right_table), when given, says which joins to match: the others
@@ -710,6 +745,9 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
     batch_size: at most this many left x right rows in one call (see `build_mapping`). A
     model can miss matches in a long list of candidates that still fits its context. None: as
     many as the context holds, as before.
+    parallel: with `candidates`, at most this many planned calls at once (`model_call` must
+    then be safe to call from several threads). Their answers are read in the planned order, so
+    the result is the same. 1: one call after the other, as before.
     """
     def wanted(a, b):
         return ((llm_tables is None or a in llm_tables or b in llm_tables)
@@ -744,7 +782,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
             max_output_tokens=max_output_tokens, source_context=source_context,
             context_tokens=context_tokens, schema_info=schema_info,
             group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-            candidates=candidates, tie_break=tie_break, batch_size=batch_size)
+            candidates=candidates, tie_break=tie_break, batch_size=batch_size, parallel=parallel)
     if any(not c.table and c.name.lower() in {"ida", "idb"} for c in tree.find_all(exp.Column)):
         raise ValueError("Qualify idA/idB columns before semantic rewriting.")
     aliases = {tables[0].alias_or_name: tables[0]}
@@ -865,7 +903,7 @@ def prepare_semantic_joins(sql_query, csv_files, bucket_dir, model_call, *, deli
                     matching_context=contexts.get(id(join)), context_tokens=context_tokens,
                     schema_info=schema_info, publication_dir=staging,
                     group_by_join_value=group_by_join_value, cardinality=cardinality, unassessed=unassessed,
-                    candidates=candidates, tie_break=tie_break, batch_size=batch_size)
+                    candidates=candidates, tie_break=tie_break, batch_size=batch_size, parallel=parallel)
                 trace = prepared["trace"]
                 traces.append(trace)
                 active_trace = None
